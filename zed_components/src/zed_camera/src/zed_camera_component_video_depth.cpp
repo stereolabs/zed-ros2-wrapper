@@ -1218,12 +1218,14 @@ bool ZedCamera::isDepthRequired()
     (mPosTrkMode != sl::POSITIONAL_TRACKING_MODE::GEN_3);
 #endif
 
-  // Object Detection (especially CUSTOM_YOLOLIKE_BOX_OBJECTS) needs depth for
-  // 3D bbox lifting. Without this, grab() runs with enable_depth=false and
-  // the Custom OD inference never produces output (is_new stays false forever).
-  bool depth_required_for_od = mObjDetRunning;
+  // Object Detection (especially CUSTOM_YOLOLIKE_BOX_OBJECTS) and Body Tracking
+  // need depth: without it, grab() runs with enable_depth=false and the
+  // inference never produces output (is_new stays false forever). This is the
+  // case whenever nothing else requires depth, e.g. with Positional Tracking
+  // GEN_3 (the SDK default) and no depth subscribers.
+  bool depth_required_for_modules = mObjDetRunning || mBodyTrkRunning;
 
-  return tot_sub > 0 || depth_required_for_pos_trk || depth_required_for_od;
+  return tot_sub > 0 || depth_required_for_pos_trk || depth_required_for_modules;
 }
 
 void ZedCamera::applyDepthSettings()

@@ -226,6 +226,9 @@ void ZedCamera::initNodeImpl()
   }
   // <---- Start camera
 
+  // Services that run in their own callback group: they need the open camera
+  initModuleServices();
+
   // Callback when the node is destroyed
   // This is used to stop the camera when the node is destroyed
   // and to stop the timers
@@ -323,9 +326,7 @@ void ZedCamera::callback_fatalError()
     RCLCPP_ERROR(
       get_logger(),
       "Stopping the process ('general.exit_on_failure' is true).");
-    // From another thread: `rclcpp::shutdown` runs the pre-shutdown callbacks
-    // of every node of the process, which must not run inside this executor
-    std::thread([]() {rclcpp::shutdown();}).detach();
+    sl_tools::stopProcessWithFailure();
   } else {
     RCLCPP_ERROR(
       get_logger(),
@@ -444,8 +445,22 @@ void ZedCamera::deInitNode()
   // <---- Verify that all the threads are not active
 
   DEBUG_COMM("All threads stopped. Closing camera...");
-  closeCamera();
+  {
+    // Waits for the executor callback that is using the camera, if any: the
+    // callbacks started from now on see `mNodeDeinitialized` and do not use it
+    std::lock_guard<std::mutex> cam_lock(mCamUseMutex);
+    closeCamera();
+  }
   DEBUG_COMM("... camera closed");
+}
+
+std::unique_lock<std::mutex> ZedCamera::lockCameraForCallback()
+{
+  std::unique_lock<std::mutex> lock(mCamUseMutex);
+  if (mNodeDeinitialized || mZed == nullptr) {
+    lock.unlock();
+  }
+  return lock;
 }
 
 ZedCamera::~ZedCamera()
@@ -459,6 +474,106 @@ ZedCamera::~ZedCamera()
   deInitNode();
   if (_debugCommon) {
     std::cout << "[ZedCamera] Destructor called" << std::endl << std::flush;
+  }
+}
+
+void ZedCamera::initModuleServices()
+{
+  // Enabling or disabling a module, or restarting the positional tracking, can
+  // take seconds: these services have their own callback group, so that the
+  // parameter services and the other callbacks of the node are not blocked
+  // meanwhile. Unlike the services of the default callback group, they are not
+  // held back while `initNode` runs: they are created once the camera is open.
+  // They lock `mRebootMutex`, so they never run during a camera reboot or the
+  // node shutdown.
+  std::string srv_prefix = "~/";
+  std::string srv_name;
+
+  mModuleSrvCbGroup =
+    create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+#if defined(FOUND_FOXY) || defined(FOUND_HUMBLE)
+  const auto & module_srv_qos = rmw_qos_profile_services_default;
+#else
+  const auto module_srv_qos = rclcpp::ServicesQoS();
+#endif
+
+#if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 52
+  // With ZED SDK v5.2 we can use Positional Tracking `GEN_3` even if depth is disabled
+  const bool pos_trk_srv =
+    mPosTrackingEnabled &&
+    (!mDepthDisabled || mPosTrkMode == sl::POSITIONAL_TRACKING_MODE::GEN_3);
+#else
+  const bool pos_trk_srv = mPosTrackingEnabled && !mDepthDisabled;
+#endif
+  if (pos_trk_srv) {
+    // Reset Pose
+    srv_name = srv_prefix + mSrvResetPoseName;
+    mResetPosTrkSrv = create_service<std_srvs::srv::Trigger>(
+      srv_name,
+      std::bind(&ZedCamera::callback_resetPosTracking, this, _1, _2, _3),
+      module_srv_qos, mModuleSrvCbGroup);
+    RCLCPP_INFO_STREAM(
+      get_logger(),
+      " * Advertised on service: '"
+        << mResetPosTrkSrv->get_service_name() << "'");
+    // Set Pose
+    srv_name = srv_prefix + mSrvSetPoseName;
+    mSetPoseSrv = create_service<zed_msgs::srv::SetPose>(
+      srv_name, std::bind(&ZedCamera::callback_setPose, this, _1, _2, _3),
+      module_srv_qos, mModuleSrvCbGroup);
+    RCLCPP_INFO_STREAM(
+      get_logger(), " * Advertised on service: '"
+        << mSetPoseSrv->get_service_name()
+        << "'");
+    // Save Area Memory: exporting the area map can take seconds
+    srv_name = srv_prefix + mSrvSaveAreaMemoryName;
+    mSaveAreaMemorySrv = create_service<zed_msgs::srv::SaveAreaMemory>(
+      srv_name,
+      std::bind(&ZedCamera::callback_saveAreaMemory, this, _1, _2, _3),
+      module_srv_qos, mModuleSrvCbGroup);
+    RCLCPP_INFO_STREAM(
+      get_logger(),
+      " * Advertised on service: '"
+        << mSaveAreaMemorySrv->get_service_name() << "'");
+  }
+
+  if (mDepthDisabled) {
+    return;
+  }
+
+  // Enable Object Detection
+  srv_name = srv_prefix + mSrvEnableObjDetName;
+  mEnableObjDetSrv = create_service<std_srvs::srv::SetBool>(
+    srv_name,
+    std::bind(&ZedCamera::callback_enableObjDet, this, _1, _2, _3),
+    module_srv_qos, mModuleSrvCbGroup);
+  RCLCPP_INFO_STREAM(
+    get_logger(),
+    " * Advertised on service: '"
+      << mEnableObjDetSrv->get_service_name() << "'");
+
+  // Enable BodyTracking
+  srv_name = srv_prefix + mSrvEnableBodyTrkName;
+  mEnableBodyTrkSrv = create_service<std_srvs::srv::SetBool>(
+    srv_name,
+    std::bind(&ZedCamera::callback_enableBodyTrk, this, _1, _2, _3),
+    module_srv_qos, mModuleSrvCbGroup);
+  RCLCPP_INFO_STREAM(
+    get_logger(),
+    " * Advertised on service: '"
+      << mEnableBodyTrkSrv->get_service_name() << "'");
+
+  if (mPosTrackingEnabled) {
+    // Enable Mapping
+    srv_name = srv_prefix + mSrvEnableMappingName;
+    mEnableMappingSrv = create_service<std_srvs::srv::SetBool>(
+      srv_name,
+      std::bind(&ZedCamera::callback_enableMapping, this, _1, _2, _3),
+      module_srv_qos, mModuleSrvCbGroup);
+    RCLCPP_INFO_STREAM(
+      get_logger(),
+      " * Advertised on service: '"
+        << mEnableMappingSrv->get_service_name() << "'");
   }
 }
 
@@ -487,32 +602,8 @@ void ZedCamera::initServices()
         get_logger(), " * Advertised on service: '"
           << mResetOdomSrv->get_service_name()
           << "'");
-      // Reset Pose
-      srv_name = srv_prefix + mSrvResetPoseName;
-      mResetPosTrkSrv = create_service<std_srvs::srv::Trigger>(
-        srv_name,
-        std::bind(&ZedCamera::callback_resetPosTracking, this, _1, _2, _3));
-      RCLCPP_INFO_STREAM(
-        get_logger(),
-        " * Advertised on service: '"
-          << mResetPosTrkSrv->get_service_name() << "'");
-      // Set Pose
-      srv_name = srv_prefix + mSrvSetPoseName;
-      mSetPoseSrv = create_service<zed_msgs::srv::SetPose>(
-        srv_name, std::bind(&ZedCamera::callback_setPose, this, _1, _2, _3));
-      RCLCPP_INFO_STREAM(
-        get_logger(), " * Advertised on service: '"
-          << mSetPoseSrv->get_service_name()
-          << "'");
-      // Save Area Memory
-      srv_name = srv_prefix + mSrvSaveAreaMemoryName;
-      mSaveAreaMemorySrv = create_service<zed_msgs::srv::SaveAreaMemory>(
-        srv_name,
-        std::bind(&ZedCamera::callback_saveAreaMemory, this, _1, _2, _3));
-      RCLCPP_INFO_STREAM(
-        get_logger(),
-        " * Advertised on service: '"
-          << mSaveAreaMemorySrv->get_service_name() << "'");
+      // `reset_pos_tracking`, `set_pose` and `save_area_memory` are created by
+      // `initModuleServices`, once the camera is open
     }
   }
 
@@ -522,39 +613,9 @@ void ZedCamera::initServices()
     mEnableDepthSrv = create_service<std_srvs::srv::SetBool>(
       srv_name,
       std::bind(&ZedCamera::callback_enableDepth, this, _1, _2, _3));
-
-    // Enable Object Detection
-    srv_name = srv_prefix + mSrvEnableObjDetName;
-    mEnableObjDetSrv = create_service<std_srvs::srv::SetBool>(
-      srv_name,
-      std::bind(&ZedCamera::callback_enableObjDet, this, _1, _2, _3));
-    RCLCPP_INFO_STREAM(
-      get_logger(),
-      " * Advertised on service: '"
-        << mEnableObjDetSrv->get_service_name() << "'");
-
-    // Enable BodyTracking
-    srv_name = srv_prefix + mSrvEnableBodyTrkName;
-    mEnableBodyTrkSrv = create_service<std_srvs::srv::SetBool>(
-      srv_name,
-      std::bind(&ZedCamera::callback_enableBodyTrk, this, _1, _2, _3));
-    RCLCPP_INFO_STREAM(
-      get_logger(),
-      " * Advertised on service: '"
-        << mEnableBodyTrkSrv->get_service_name() << "'");
-
-    if (mPosTrackingEnabled) {
-      // Enable Mapping
-      srv_name = srv_prefix + mSrvEnableMappingName;
-      mEnableMappingSrv = create_service<std_srvs::srv::SetBool>(
-        srv_name,
-        std::bind(&ZedCamera::callback_enableMapping, this, _1, _2, _3));
-      RCLCPP_INFO_STREAM(
-        get_logger(),
-        " * Advertised on service: '"
-          << mEnableMappingSrv->get_service_name() << "'");
-    }
   }
+  // The services that enable a module are created by `initModuleServices`,
+  // once the camera is open
 
   // Enable Streaming
   srv_name = srv_prefix + mSrvEnableStreamingName;
@@ -2564,6 +2625,23 @@ rcl_interfaces::msg::SetParametersResult ZedCamera::callback_dynamicParamChange(
 
   DEBUG_STREAM_COMM("Modifying " << parameters.size() << " parameters");
 
+  // An exposure time outside the range of the camera is refused before anything changes
+  for (const auto & param : parameters) {
+    const std::string & name = param.get_name();
+    if ((name == "video.exposure_time" || name == "video.auto_exposure_time_range_min" ||
+      name == "video.auto_exposure_time_range_max") &&
+      param.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER)
+    {
+      result.reason = sl_tools::checkExposureTime(
+        name, static_cast<int>(param.as_int()), mCamExpTimeLimitMin, mCamExpTimeLimitMax);
+      if (!result.reason.empty()) {
+        result.successful = false;
+        RCLCPP_WARN_STREAM(get_logger(), result.reason);
+        return result;
+      }
+    }
+  }
+
   int count = 0;
 
   for (const rclcpp::Parameter & param : parameters) {
@@ -2643,8 +2721,14 @@ rcl_interfaces::msg::SetParametersResult ZedCamera::callback_dynamicParamChange(
         val = mPcPubRate;
       }
 
-      mFusedPcPubRate = val;
-      startFusedPcTimer(mFusedPcPubRate);  // Reset publishing timer
+      {
+        // The Spatial Mapping service can start or stop the mapping meanwhile
+        std::lock_guard<std::mutex> lock(mMappingMutex);
+        mFusedPcPubRate = val;
+        if (mSpatialMappingRunning) {
+          startFusedPcTimer(mFusedPcPubRate);  // Reset publishing timer
+        }
+      }
 
       DEBUG_STREAM_DYN_PARAMS(
         "Parameter '" << param.get_name()
@@ -3098,13 +3182,15 @@ void ZedCamera::initPublishers()
     // ----> Camera/imu transform message
     if (mPublishSensImuTransf) {
       std::string cam_imu_tr_topic = mTopicRoot + "left_cam_imu_transform";
+      // Published once, with TRANSIENT_LOCAL durability: the intra-process
+      // communication is disabled for this topic, as it does not support this
+      // durability on all the ROS 2 distributions
       auto qos = mQos;
-      if (!mUsingIPC) {
-        // Use TRANSIENT_LOCAL durability if not using intra-process comms
-        qos = qos.durability(rclcpp::DurabilityPolicy::TransientLocal);
-      }
+      qos = qos.durability(rclcpp::DurabilityPolicy::TransientLocal);
+      auto pub_opt = mPubOpt;
+      pub_opt.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
       mPubCamImuTransf = create_publisher<geometry_msgs::msg::TransformStamped>(
-        cam_imu_tr_topic, qos, mPubOpt);
+        cam_imu_tr_topic, qos, pub_opt);
 
       RCLCPP_INFO_STREAM(
         get_logger(), " * Advertised on topic: " << mPubCamImuTransf->get_topic_name());
@@ -3250,10 +3336,18 @@ bool ZedCamera::startCamera()
 
   mStaticTfPublished = false;
   mStaticImuTfPublished = false;
-  if (!mUsingIPC) {
+  // The static broadcaster works with intra-process communication: it
+  // disables it for `/tf_static` (Humble), or the transient local durability
+  // is supported in intra-process (Jazzy and newer). Not with Foxy.
+#ifdef FOUND_FOXY
+  mStaticTfAvailable = !mUsingIPC;
+#else
+  mStaticTfAvailable = true;
+#endif
+  if (mStaticTfAvailable) {
     mStaticTfBroadcaster =
       std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
-  } else { // Cannot use TRANSIENT_LOCAL with intra-process comms
+  } else {
     mStaticTfBroadcaster.reset();
   }
   // <---- TF2 Transform
@@ -3518,6 +3612,16 @@ bool ZedCamera::startCamera()
     // Negative codes are warnings: the camera is open, but with a fallback
     // (e.g. CONFIGURATION_FALLBACK when the requested depth compute device is
     // not available). Retrying `open()` would fail on an already opened camera.
+    // A warning can also come with a camera that is not open (e.g. ZED X One 4K
+    // in 'QHDPLUS' without HDR): the
+    // settings do not work, so it is a failure and it is not retried.
+    if (mConnStatus < sl::ERROR_CODE::SUCCESS && !mZed->isOpened()) {
+      RCLCPP_ERROR_STREAM(
+        get_logger(),
+        "The camera could not be opened with the requested settings (" << sl::toString(
+          mConnStatus).c_str() << "). Check the ZED SDK messages above.");
+      return false;
+    }
     if (mConnStatus < sl::ERROR_CODE::SUCCESS) {
       RCLCPP_WARN_STREAM(
         get_logger(),
@@ -3869,6 +3973,7 @@ bool ZedCamera::startCamera()
   RCLCPP_INFO_STREAM(
     get_logger(), " * Camera Model  -> "
       << sl::toString(mCamRealModel).c_str());
+  fitExposureTimeToCamera();
   mCamSerialNumber = camInfo.serial_number;
   RCLCPP_INFO_STREAM(get_logger(), " * Serial Number -> " << mCamSerialNumber);
 
@@ -4045,292 +4150,61 @@ bool ZedCamera::startCamera()
   }
   // <---- Set Region of Interest
 
-  // ----> Check default camera settings
+  // ----> Log the default camera settings
+  // Debug only: a setting that the camera does not report is logged, it never
+  // stops the node
   if (_debugCamCtrl && !mSvoMode) {
-    int value;
-    sl::ERROR_CODE err;
-    sl::VIDEO_SETTINGS setting;
+    using VS = sl::VIDEO_SETTINGS;
+    const bool zedx = sl_tools::isZEDX(mCamRealModel);
 
-    if (!sl_tools::isZEDX(mCamRealModel)) {
-      setting = sl::VIDEO_SETTINGS::BRIGHTNESS;
-      err = mZed->getCameraSettings(setting, value);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str()
-            << ": "
-            << sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "Default value for " << sl::toString(setting).c_str()
-                             << ": " << value);
-
-      setting = sl::VIDEO_SETTINGS::CONTRAST;
-      err = mZed->getCameraSettings(setting, value);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str()
-            << ": "
-            << sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "Default value for " << sl::toString(setting).c_str()
-                             << ": " << value);
-
-      setting = sl::VIDEO_SETTINGS::HUE;
-      err = mZed->getCameraSettings(setting, value);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str()
-            << ": "
-            << sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "Default value for " << sl::toString(setting).c_str()
-                             << ": " << value);
+    std::vector<VS> settings;
+    if (!zedx) {
+      settings = {VS::BRIGHTNESS, VS::CONTRAST, VS::HUE};
     }
-
-    setting = sl::VIDEO_SETTINGS::SATURATION;
-    err = mZed->getCameraSettings(setting, value);
-    if (err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error Getting default param for "
-          << sl::toString(setting).c_str()
-          << ": "
-          << sl::toString(err).c_str());
-      throw sl_tools::NodeFatalError("The camera settings cannot be read");
-    }
-    DEBUG_STREAM_CTRL(
-      "Default value for " << sl::toString(setting).c_str()
-                           << ": " << value);
-
-    setting = sl::VIDEO_SETTINGS::SHARPNESS;
-    err = mZed->getCameraSettings(setting, value);
-    if (err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error Getting default param for "
-          << sl::toString(setting).c_str()
-          << ": "
-          << sl::toString(err).c_str());
-      throw sl_tools::NodeFatalError("The camera settings cannot be read");
-    }
-    DEBUG_STREAM_CTRL(
-      "Default value for " << sl::toString(setting).c_str()
-                           << ": " << value);
-
-    setting = sl::VIDEO_SETTINGS::GAMMA;
-    err = mZed->getCameraSettings(setting, value);
-    if (err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error Getting default param for "
-          << sl::toString(setting).c_str()
-          << ": "
-          << sl::toString(err).c_str());
-      throw sl_tools::NodeFatalError("The camera settings cannot be read");
-    }
-    DEBUG_STREAM_CTRL(
-      "Default value for " << sl::toString(setting).c_str()
-                           << ": " << value);
-
-    setting = sl::VIDEO_SETTINGS::AEC_AGC;
-    err = mZed->getCameraSettings(setting, value);
-    if (err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error Getting default param for "
-          << sl::toString(setting).c_str()
-          << ": "
-          << sl::toString(err).c_str());
-      throw sl_tools::NodeFatalError("The camera settings cannot be read");
-    }
-    DEBUG_STREAM_CTRL(
-      "Default value for " << sl::toString(setting).c_str()
-                           << ": " << value);
-
-    setting = sl::VIDEO_SETTINGS::EXPOSURE;
-    err = mZed->getCameraSettings(setting, value);
-    if (err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error Getting default param for "
-          << sl::toString(setting).c_str()
-          << ": "
-          << sl::toString(err).c_str());
-      throw sl_tools::NodeFatalError("The camera settings cannot be read");
-    }
-    DEBUG_STREAM_CTRL(
-      "Default value for " << sl::toString(setting).c_str()
-                           << ": " << value);
-
-    setting = sl::VIDEO_SETTINGS::GAIN;
-    err = mZed->getCameraSettings(setting, value);
-    if (err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error Getting default param for "
-          << sl::toString(setting).c_str()
-          << ": "
-          << sl::toString(err).c_str());
-      throw sl_tools::NodeFatalError("The camera settings cannot be read");
-    }
-    DEBUG_STREAM_CTRL(
-      "Default value for " << sl::toString(setting).c_str()
-                           << ": " << value);
-
-    setting = sl::VIDEO_SETTINGS::WHITEBALANCE_AUTO;
-    err = mZed->getCameraSettings(setting, value);
-    if (err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error Getting default param for "
-          << sl::toString(setting).c_str()
-          << ": "
-          << sl::toString(err).c_str());
-      throw sl_tools::NodeFatalError("The camera settings cannot be read");
-    }
-    DEBUG_STREAM_CTRL(
-      "Default value for " << sl::toString(setting).c_str()
-                           << ": " << value);
-
-    setting = sl::VIDEO_SETTINGS::WHITEBALANCE_TEMPERATURE;
-    err = mZed->getCameraSettings(setting, value);
-    if (err != sl::ERROR_CODE::SUCCESS) {
-      RCLCPP_ERROR_STREAM(
-        get_logger(), "Error Getting default param for "
-          << sl::toString(setting).c_str()
-          << ": "
-          << sl::toString(err).c_str());
-      throw sl_tools::NodeFatalError("The camera settings cannot be read");
-    }
-    DEBUG_STREAM_CTRL(
-      "Default value for " << sl::toString(setting).c_str()
-                           << ": " << value);
-
-    if (sl_tools::isZEDX(mCamRealModel)) {
-      int value_min, value_max;
-
-      setting = sl::VIDEO_SETTINGS::EXPOSURE_TIME;
-      err = mZed->getCameraSettings(setting, value);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str()
-            << ": "
-            << sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "[ZEDX] Default value for "
-          << sl::toString(setting).c_str() << ": " << value);
-
-      setting = sl::VIDEO_SETTINGS::AUTO_EXPOSURE_TIME_RANGE;
-      err = mZed->getCameraSettings(setting, value_min, value_max);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str() << ": " <<
-            sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "[ZEDX] Default value for " <<
-          sl::toString(setting).c_str() << ": [" << value_min << "," <<
-          value_max
-                                    << "]");
-
+    settings.insert(
+      settings.end(),
+      {VS::SATURATION, VS::SHARPNESS, VS::GAMMA, VS::AEC_AGC, VS::EXPOSURE, VS::GAIN,
+        VS::WHITEBALANCE_AUTO, VS::WHITEBALANCE_TEMPERATURE});
+    if (zedx) {
+      settings.insert(
+        settings.end(), {VS::EXPOSURE_TIME, VS::ANALOG_GAIN, VS::DIGITAL_GAIN});
       if (!mStreamMode) {
-        setting = sl::VIDEO_SETTINGS::EXPOSURE_COMPENSATION;
-        err = mZed->getCameraSettings(setting, value);
-        if (err != sl::ERROR_CODE::SUCCESS) {
-          RCLCPP_ERROR_STREAM(
-            get_logger(), "Error Getting default param for "
-              << sl::toString(setting).c_str()
-              << ": "
-              << sl::toString(err).c_str());
-          throw sl_tools::NodeFatalError("The camera settings cannot be read");
-        }
+        settings.insert(settings.end(), {VS::EXPOSURE_COMPENSATION, VS::DENOISING});
+      }
+    }
+
+    for (const auto setting : settings) {
+      int value = 0;
+      const sl::ERROR_CODE err = mZed->getCameraSettings(setting, value);
+      if (err == sl::ERROR_CODE::SUCCESS) {
+        DEBUG_STREAM_CTRL("Default value for " << sl::toString(setting).c_str() << ": " << value);
+      } else {
         DEBUG_STREAM_CTRL(
-          "[ZEDX] Default value for "
-            << sl::toString(setting).c_str() << ": " << value);
+          "Default value for " << sl::toString(setting).c_str()
+                               << " not available: " << sl::toString(err).c_str());
       }
+    }
 
-      setting = sl::VIDEO_SETTINGS::ANALOG_GAIN;
-      err = mZed->getCameraSettings(setting, value);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str()
-            << ": "
-            << sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "[ZEDX] Default value for "
-          << sl::toString(setting).c_str() << ": " << value);
-
-      setting = sl::VIDEO_SETTINGS::AUTO_ANALOG_GAIN_RANGE;
-      err = mZed->getCameraSettings(setting, value_min, value_max);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str() << ": " <<
-            sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "[ZEDX] Default value for " <<
-          sl::toString(setting).c_str() << ": [" << value_min << "," <<
-          value_max
-                                    << "]");
-
-      setting = sl::VIDEO_SETTINGS::DIGITAL_GAIN;
-      err = mZed->getCameraSettings(setting, value);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str()
-            << ": "
-            << sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "[ZEDX] Default value for "
-          << sl::toString(setting).c_str() << ": " << value);
-
-      setting = sl::VIDEO_SETTINGS::AUTO_DIGITAL_GAIN_RANGE;
-      err = mZed->getCameraSettings(setting, value_min, value_max);
-      if (err != sl::ERROR_CODE::SUCCESS) {
-        RCLCPP_ERROR_STREAM(
-          get_logger(), "Error Getting default param for "
-            << sl::toString(setting).c_str() << ": " <<
-            sl::toString(err).c_str());
-        throw sl_tools::NodeFatalError("The camera settings cannot be read");
-      }
-      DEBUG_STREAM_CTRL(
-        "[ZEDX] Default value for " <<
-          sl::toString(setting).c_str() << ": [" << value_min << "," <<
-          value_max
-                                    << "]");
-
-      if (!mStreamMode) {
-        setting = sl::VIDEO_SETTINGS::DENOISING;
-        err = mZed->getCameraSettings(setting, value);
-        if (err != sl::ERROR_CODE::SUCCESS) {
-          RCLCPP_ERROR_STREAM(
-            get_logger(), "Error Getting default param for "
-              << sl::toString(setting).c_str()
-              << ": "
-              << sl::toString(err).c_str());
-          throw sl_tools::NodeFatalError("The camera settings cannot be read");
+    if (zedx) {
+      for (const auto setting :
+        {VS::AUTO_EXPOSURE_TIME_RANGE, VS::AUTO_ANALOG_GAIN_RANGE, VS::AUTO_DIGITAL_GAIN_RANGE})
+      {
+        int value_min = 0;
+        int value_max = 0;
+        const sl::ERROR_CODE err = mZed->getCameraSettings(setting, value_min, value_max);
+        if (err == sl::ERROR_CODE::SUCCESS) {
+          DEBUG_STREAM_CTRL(
+            "Default value for " << sl::toString(setting).c_str() << ": [" << value_min << ","
+                                 << value_max << "]");
+        } else {
+          DEBUG_STREAM_CTRL(
+            "Default value for " << sl::toString(setting).c_str()
+                                 << " not available: " << sl::toString(err).c_str());
         }
-        DEBUG_STREAM_CTRL(
-          "[ZEDX] Default value for "
-            << sl::toString(setting).c_str() << ": " << value);
       }
     }
   }
-  // <----> Check default camera settings
+  // <---- Log the default camera settings
 
   // ----> Camera Info messages
   mLeftCamInfoMsg = std::make_shared<sensor_msgs::msg::CameraInfo>();
@@ -4357,7 +4231,10 @@ bool ZedCamera::startCamera()
   // automatic
   if (!mSvoMode && (!mSimMode || SIM_VIDEO_SETTINGS)) {
     mZed->setCameraSettings(sl::VIDEO_SETTINGS::AEC_AGC, 0);
-    mZed->setCameraSettings(sl::VIDEO_SETTINGS::WHITEBALANCE_AUTO, 0);
+    // The white balance is fixed on the ZED X HDR cameras: the ZED SDK warns if it is set
+    if (!sl_tools::isZEDXHDR(mCamRealModel)) {
+      mZed->setCameraSettings(sl::VIDEO_SETTINGS::WHITEBALANCE_AUTO, 0);
+    }
 
     // Lock on Positional Tracking mutex to avoid race conditions
     std::lock_guard<std::mutex> lock(mPtMutex);
@@ -4624,6 +4501,7 @@ void ZedCamera::startPathPubTimer(double pathTimerRate)
       std::chrono::duration_cast<std::chrono::milliseconds>(pubPeriod_msec),
       std::bind(&ZedCamera::callback_pubPaths, this));
 
+    std::lock_guard<std::mutex> lock(mPathMutex);
     if (mOdomPath.size() == 0 && mPosePath.size() == 0) {
       if (mPathMaxCount != -1) {
         DEBUG_STREAM_PT("Path vectors reserved " << mPathMaxCount << " poses.");
@@ -4636,13 +4514,21 @@ void ZedCamera::startPathPubTimer(double pathTimerRate)
       }
     }
   } else {
-    mOdomPath.clear();
-    mPosePath.clear();
+    clearPaths();
     mPathTimer->cancel();
     RCLCPP_INFO_STREAM(
       get_logger(), "Path topics not published -> Pub. rate: "
         << pathTimerRate << " Hz");
   }
+}
+
+void ZedCamera::clearPaths()
+{
+  std::lock_guard<std::mutex> lock(mPathMutex);
+  mOdomPath.clear();
+  mPosePath.clear();
+  // The poses of the previous tracking session must not be added again
+  mPathPosesValid = false;
 }
 
 bool ZedCamera::startPosTracking()
@@ -4654,6 +4540,12 @@ bool ZedCamera::startPosTracking()
 bool ZedCamera::startPosTrackingLocked()
 {
   // Caller must hold mPtMutex.
+
+  // The callbacks that feed the positional tracking or the fusion (motion
+  // prior, GNSS fix, geo conversions) run in the default callback group, while
+  // the restart can run in the grab thread or in the module services group:
+  // they skip or wait for the restart
+  std::lock_guard<std::mutex> restart_lock(mPtRestartMutex);
 
 #if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 52
   // With ZED SDK v5.2 we can use Positional Tracking `GEN_3` even if depth is
@@ -5118,7 +5010,11 @@ void ZedCamera::stop3dMapping()
   mSpatialMappingRunning = false;
   mMappingEnabled = false;
 
-  mZed->disableSpatialMapping();
+  {
+    // Wait for a fused point cloud extraction in progress
+    std::lock_guard<std::mutex> lock(mFusedPcMutex);
+    mZed->disableSpatialMapping();
+  }
 
   RCLCPP_INFO(get_logger(), "=== Spatial Mapping stopped ===");
 }
@@ -5605,7 +5501,7 @@ void ZedCamera::publishImuFrameAndTopic()
     return;
   }
 
-  if (!mUsingIPC && mStaticImuTfPublished) {
+  if (mStaticTfAvailable && mStaticImuTfPublished) {
     DEBUG_ONCE_TF("Static Imu TF and Transient Local message already published");
     return;
   }
@@ -5641,6 +5537,8 @@ void ZedCamera::publishImuFrameAndTopic()
 
   // Publish IMU TF as static TF
   if (!mPublishImuTF) {
+    // Only the transient local message is required: it is published once too
+    mStaticImuTfPublished = true;
     return;
   }
 
@@ -5664,7 +5562,7 @@ void ZedCamera::publishImuFrameAndTopic()
   transformStamped.transform.translation.y = sl_tr.y;
   transformStamped.transform.translation.z = sl_tr.z;
 
-  if (mUsingIPC) {
+  if (!mStaticTfAvailable) {
     mTfBroadcaster->sendTransform(transformStamped);
     DEBUG_STREAM_TF(
       "Broadcasted new IMU dynamic transform: "
@@ -6039,8 +5937,7 @@ void ZedCamera::threadFunc_zedGrab()
                 " * Camera pose reset to initial conditions.");
 
               mResetOdomFromSrv = true;
-              mOdomPath.clear();
-              mPosePath.clear();
+              clearPaths();
 
               // Restart tracking: mPtMutex is already held by the grab loop
               startPosTrackingLocked();
@@ -6344,6 +6241,16 @@ void ZedCamera::threadFunc_zedGrab()
               }
               DEBUG_PT("=== processGeoPose ===");
               processGeoPose();
+            }
+
+            // The path timer runs in another thread: it reads a copy of the poses
+            {
+              std::lock_guard<std::mutex> path_lock(mPathMutex);
+              mPathOdom2BaseTransf = mOdom2BaseTransf;
+              mPathMap2BaseTransf = mMap2BaseTransf;
+              mPathMap2UtmTransf = mMap2UtmTransf;
+              mPathPoseStamp = mFrameTimestamp;
+              mPathPosesValid = true;
             }
           }
 
@@ -7095,7 +7002,7 @@ void ZedCamera::publishCameraTFs(rclcpp::Time t)
     return;
   }
 
-  if (!mUsingIPC && mStaticTfPublished) {
+  if (mStaticTfAvailable && mStaticTfPublished) {
     DEBUG_ONCE_TF("Static Camera TF already broadcasted");
     return;
   }
@@ -7210,7 +7117,7 @@ void ZedCamera::publishCameraTFs(rclcpp::Time t)
 
   // ----> Lambda function to publish transform with debug info
   auto publishTransform = [&](const geometry_msgs::msg::TransformStamped & tf) {
-      if (mUsingIPC) {
+      if (!mStaticTfAvailable) {
         mTfBroadcaster->sendTransform(tf);
         DEBUG_STREAM_TF(
           "Broadcasted new dynamic transform: "
@@ -7580,10 +7487,10 @@ bool ZedCamera::areSensorsDataNeeded() const
   {
     return true;
   }
-  // The camera to IMU transform is sent once, or with each sample when the
-  // intra-process communication is used (no static TF)
+  // The camera to IMU transform is sent once, or with each sample when no
+  // static TF is available
   return (mPublishImuTF || mPublishSensImuTransf) &&
-         (mUsingIPC || !mStaticImuTfPublished);
+         (!mStaticTfAvailable || !mStaticImuTfPublished);
 }
 
 bool ZedCamera::isTrackedPoseValid() const
@@ -7628,7 +7535,10 @@ void ZedCamera::processOdometry()
 
     // Propagate Odom transform in time
     mOdom2BaseTransf.setIdentity();
-    mOdomPath.clear();
+    {
+      std::lock_guard<std::mutex> lock(mPathMutex);
+      mOdomPath.clear();
+    }
 
     mResetOdomFromSrv = false;
   } else {
@@ -8992,6 +8902,11 @@ bool ZedCamera::updatePosTrackingSubscribers(bool force)
 
 void ZedCamera::callback_pubTemp()
 {
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    return;
+  }
+
   DEBUG_STREAM_ONCE_SENS("Temperatures callback called");
 
   if (mGrabStatus != sl::ERROR_CODE::SUCCESS && mGrabStatus != sl::ERROR_CODE::CORRUPTED_FRAME) {
@@ -9127,7 +9042,19 @@ void ZedCamera::callback_pubTemp()
 
 void ZedCamera::callback_pubFusedPc()
 {
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    return;
+  }
+
   DEBUG_STREAM_ONCE_MAP("Mapping callback called");
+
+  // The Spatial Mapping service runs in its own callback group: it can stop
+  // the mapping during this callback
+  std::lock_guard<std::mutex> lock(mFusedPcMutex);
+  if (!mSpatialMappingRunning) {
+    return;
+  }
 
   auto pointcloudFusedMsg = std::make_unique<sensor_msgs::msg::PointCloud2>();
 
@@ -9268,43 +9195,53 @@ void ZedCamera::callback_pubPaths()
     return;
   }
 
+  // The positional tracking services and the grab thread clear the paths, and the grab thread
+  // updates the poses
+  std::lock_guard<std::mutex> path_lock(mPathMutex);
+  if (!mPathPosesValid) {
+    // No pose since the tracking started or restarted
+    return;
+  }
+
+  const tf2::Transform & odom2base = mPathOdom2BaseTransf;
+  const tf2::Transform & map2base = mPathMap2BaseTransf;
+  const tf2::Transform & map2utm = mPathMap2UtmTransf;
+  const rclcpp::Time pose_stamp = mPathPoseStamp + rclcpp::Duration(0, mTfOffset * 1e9);
+
   geometry_msgs::msg::PoseStamped odomPose;
   geometry_msgs::msg::PoseStamped mapPose;
   geometry_msgs::msg::PoseStamped utmPose;
 
-  odomPose.header.stamp =
-    mFrameTimestamp + rclcpp::Duration(0, mTfOffset * 1e9);
+  odomPose.header.stamp = pose_stamp;
   odomPose.header.frame_id = mMapFrameId;    // map_frame
-  odomPose.pose.position.x = mOdom2BaseTransf.getOrigin().x();
-  odomPose.pose.position.y = mOdom2BaseTransf.getOrigin().y();
-  odomPose.pose.position.z = mOdom2BaseTransf.getOrigin().z();
-  odomPose.pose.orientation.x = mOdom2BaseTransf.getRotation().x();
-  odomPose.pose.orientation.y = mOdom2BaseTransf.getRotation().y();
-  odomPose.pose.orientation.z = mOdom2BaseTransf.getRotation().z();
-  odomPose.pose.orientation.w = mOdom2BaseTransf.getRotation().w();
+  odomPose.pose.position.x = odom2base.getOrigin().x();
+  odomPose.pose.position.y = odom2base.getOrigin().y();
+  odomPose.pose.position.z = odom2base.getOrigin().z();
+  odomPose.pose.orientation.x = odom2base.getRotation().x();
+  odomPose.pose.orientation.y = odom2base.getRotation().y();
+  odomPose.pose.orientation.z = odom2base.getRotation().z();
+  odomPose.pose.orientation.w = odom2base.getRotation().w();
 
-  mapPose.header.stamp =
-    mFrameTimestamp + rclcpp::Duration(0, mTfOffset * 1e9);
+  mapPose.header.stamp = pose_stamp;
   mapPose.header.frame_id = mMapFrameId;    // map_frame
-  mapPose.pose.position.x = mMap2BaseTransf.getOrigin().x();
-  mapPose.pose.position.y = mMap2BaseTransf.getOrigin().y();
-  mapPose.pose.position.z = mMap2BaseTransf.getOrigin().z();
-  mapPose.pose.orientation.x = mMap2BaseTransf.getRotation().x();
-  mapPose.pose.orientation.y = mMap2BaseTransf.getRotation().y();
-  mapPose.pose.orientation.z = mMap2BaseTransf.getRotation().z();
-  mapPose.pose.orientation.w = mMap2BaseTransf.getRotation().w();
+  mapPose.pose.position.x = map2base.getOrigin().x();
+  mapPose.pose.position.y = map2base.getOrigin().y();
+  mapPose.pose.position.z = map2base.getOrigin().z();
+  mapPose.pose.orientation.x = map2base.getRotation().x();
+  mapPose.pose.orientation.y = map2base.getRotation().y();
+  mapPose.pose.orientation.z = map2base.getRotation().z();
+  mapPose.pose.orientation.w = map2base.getRotation().w();
 
   if (mGnssFusionEnabled) {
-    utmPose.header.stamp =
-      mFrameTimestamp + rclcpp::Duration(0, mTfOffset * 1e9);
+    utmPose.header.stamp = pose_stamp;
     utmPose.header.frame_id = mMapFrameId;    // mUtmFrameId;  // map_frame
-    utmPose.pose.position.x = mMap2UtmTransf.getOrigin().x();
-    utmPose.pose.position.y = mMap2UtmTransf.getOrigin().y();
-    utmPose.pose.position.z = mMap2UtmTransf.getOrigin().z();
-    utmPose.pose.orientation.x = mMap2UtmTransf.getRotation().x();
-    utmPose.pose.orientation.y = mMap2UtmTransf.getRotation().y();
-    utmPose.pose.orientation.z = mMap2UtmTransf.getRotation().z();
-    utmPose.pose.orientation.w = mMap2UtmTransf.getRotation().w();
+    utmPose.pose.position.x = map2utm.getOrigin().x();
+    utmPose.pose.position.y = map2utm.getOrigin().y();
+    utmPose.pose.position.z = map2utm.getOrigin().z();
+    utmPose.pose.orientation.x = map2utm.getRotation().x();
+    utmPose.pose.orientation.y = map2utm.getRotation().y();
+    utmPose.pose.orientation.z = map2utm.getRotation().z();
+    utmPose.pose.orientation.w = map2utm.getRotation().w();
   }
 
   // Circular vector
@@ -9372,6 +9309,13 @@ void ZedCamera::callback_enableDepth(
 {
   (void)request_header;
 
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   RCLCPP_INFO(get_logger(), "** Enable Depth service called **");
 
   if (mDepthMode == sl::DEPTH_MODE::NONE) {
@@ -9434,6 +9378,20 @@ void ZedCamera::callback_saveAreaMemory(
 
   RCLCPP_INFO(get_logger(), "** Save Area Memory service called **");
 
+  // Own callback group: wait for a camera reboot in progress
+  std::lock_guard<std::mutex> reboot_lock(mRebootMutex);
+  if (mNodeDeinitialized || mZed == nullptr) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
+  // The positional tracking can be restarting in the grab thread: wait for the
+  // restart, the area map cannot be exported while the module is disabled and
+  // enabled again. `~/reset_pos_tracking` and `~/set_pose` share this callback
+  // group, so they never run at the same time as this service.
+  std::lock_guard<std::mutex> restart_lock(mPtRestartMutex);
+
   if (!mPosTrackingStarted) {
     RCLCPP_WARN(get_logger(), " * Pos. Tracking was not started");
     res->message = "Positional tracking not started";
@@ -9491,6 +9449,14 @@ void ZedCamera::callback_resetPosTracking(
 
   RCLCPP_INFO(get_logger(), "** Reset Pos. Tracking service called **");
 
+  // Own callback group: wait for a camera reboot in progress
+  std::lock_guard<std::mutex> reboot_lock(mRebootMutex);
+  if (mNodeDeinitialized || mZed == nullptr) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   if (!mPosTrackingStarted) {
     RCLCPP_WARN(get_logger(), "Pos. Tracking was not started");
     res->message = "Positional tracking not active";
@@ -9498,12 +9464,13 @@ void ZedCamera::callback_resetPosTracking(
     return;
   }
 
-  mResetOdomFromSrv = true;
-  mOdomPath.clear();
-  mPosePath.clear();
-
   // Restart tracking
-  startPosTracking();
+  {
+    std::lock_guard<std::mutex> lock(mPtMutex);
+    mResetOdomFromSrv = true;
+    clearPaths();
+    startPosTrackingLocked();
+  }
 
   res->message = "Positional tracking reset OK";
   res->success = true;
@@ -9517,6 +9484,14 @@ void ZedCamera::callback_setPose(
   (void)request_header;
 
   RCLCPP_INFO(get_logger(), "** Set Pose service called **");
+
+  // Own callback group: wait for a camera reboot in progress
+  std::lock_guard<std::mutex> reboot_lock(mRebootMutex);
+  if (mNodeDeinitialized || mZed == nullptr) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   if (mGnssFusionEnabled) {
     RCLCPP_WARN(
@@ -9541,20 +9516,22 @@ void ZedCamera::callback_setPose(
     return;
   }
 
-  mInitialBasePose[0] = req->pos[0];
-  mInitialBasePose[1] = req->pos[1];
-  mInitialBasePose[2] = req->pos[2];
+  // Restart tracking from the new pose: the grab thread reads the initial pose
+  // when it restarts the tracking, under the same mutex
+  {
+    std::lock_guard<std::mutex> lock(mPtMutex);
+    mInitialBasePose[0] = req->pos[0];
+    mInitialBasePose[1] = req->pos[1];
+    mInitialBasePose[2] = req->pos[2];
 
-  mInitialBasePose[3] = req->orient[0];
-  mInitialBasePose[4] = req->orient[1];
-  mInitialBasePose[5] = req->orient[2];
+    mInitialBasePose[3] = req->orient[0];
+    mInitialBasePose[4] = req->orient[1];
+    mInitialBasePose[5] = req->orient[2];
 
-  mResetOdomFromSrv = true;
-  mOdomPath.clear();
-  mPosePath.clear();
-
-  // Restart tracking
-  startPosTracking();
+    mResetOdomFromSrv = true;
+    clearPaths();
+    startPosTrackingLocked();
+  }
 
   res->message = "Positional Tracking new pose OK";
   res->success = true;
@@ -9568,6 +9545,14 @@ void ZedCamera::callback_enableObjDet(
   (void)request_header;
 
   RCLCPP_INFO(get_logger(), "** Enable Object Detection service called **");
+
+  // Own callback group: wait for a camera reboot in progress
+  std::lock_guard<std::mutex> reboot_lock(mRebootMutex);
+  if (mNodeDeinitialized || mZed == nullptr) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   std::lock_guard<std::mutex> lock(mObjDetMutex);
 
@@ -9627,6 +9612,14 @@ void ZedCamera::callback_enableBodyTrk(
 
   RCLCPP_INFO(get_logger(), "** Enable Body Tracking service called **");
 
+  // Own callback group: wait for a camera reboot in progress
+  std::lock_guard<std::mutex> reboot_lock(mRebootMutex);
+  if (mNodeDeinitialized || mZed == nullptr) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(mBodyTrkMutex);
 
   if (sl_tools::isZED(mCamRealModel)) {
@@ -9685,6 +9678,14 @@ void ZedCamera::callback_enableMapping(
 
   RCLCPP_INFO(get_logger(), "** Enable Spatial Mapping service called **");
 
+  // Own callback group: wait for a camera reboot in progress
+  std::lock_guard<std::mutex> reboot_lock(mRebootMutex);
+  if (mNodeDeinitialized || mZed == nullptr) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(mMappingMutex);
 
   if (req->data) {
@@ -9738,6 +9739,13 @@ void ZedCamera::callback_enableStreaming(
 {
   (void)request_header;
 
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   if (req->data) {
 
     if (mStreamingServerRunning) {
@@ -9781,6 +9789,13 @@ void ZedCamera::callback_startSvoRec(
   std::shared_ptr<zed_msgs::srv::StartSvoRec_Response> res)
 {
   (void)request_header;
+
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   RCLCPP_INFO(get_logger(), "** Start SVO Recording service called **");
 
@@ -9887,6 +9902,13 @@ void ZedCamera::callback_stopSvoRec(
   (void)request_header;
   (void)req;
 
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   RCLCPP_INFO(get_logger(), "** Stop SVO Recording service called **");
 
   std::lock_guard<std::mutex> lock(mRecMutex);
@@ -9912,6 +9934,13 @@ void ZedCamera::callback_pauseSvoRec(
   std::shared_ptr<std_srvs::srv::SetBool_Response> res)
 {
   (void)request_header;
+
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   RCLCPP_INFO_STREAM(
     get_logger(),
@@ -9943,6 +9972,13 @@ void ZedCamera::callback_pauseSvoInput(
   std::shared_ptr<std_srvs::srv::Trigger_Response> res)
 {
   (void)request_header;
+
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   RCLCPP_INFO(get_logger(), "** Pause SVO Input service called **");
 
@@ -9984,6 +10020,13 @@ void ZedCamera::callback_setSvoFrame(
   std::shared_ptr<zed_msgs::srv::SetSvoFrame_Response> res)
 {
   (void)request_header;
+
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   RCLCPP_INFO(get_logger(), "** Set SVO Frame service called **");
 
@@ -10675,7 +10718,18 @@ void ZedCamera::processSvoGnssData()
 #if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 56
 void ZedCamera::callback_motionPrior(const nav_msgs::msg::Odometry::SharedPtr msg)
 {
-  // No lock: the subscription uses the node's default (mutually exclusive) callback group
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    return;
+  }
+
+  // The positional tracking can be restarting in the grab thread or in the
+  // module services group: skip this sample instead of blocking the default
+  // callback group
+  std::unique_lock<std::mutex> restart_lock(mPtRestartMutex, std::try_to_lock);
+  if (!restart_lock.owns_lock()) {
+    return;
+  }
   // The ZED SDK accepts samples only while the positional tracking runs
   if (!mZed || !mPosTrackingStarted) {
     mMotionPriorHasPrev = false;
@@ -10809,6 +10863,11 @@ void ZedCamera::callback_motionPrior(const nav_msgs::msg::Odometry::SharedPtr ms
 #endif
 void ZedCamera::callback_gnssFix(const sensor_msgs::msg::NavSatFix::SharedPtr msg)
 {
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    return;
+  }
+
   sl::GNSSData gnssData;
 
   // ----> GNSS Fix stats
@@ -10946,7 +11005,13 @@ void ZedCamera::callback_gnssFix(const sensor_msgs::msg::NavSatFix::SharedPtr ms
 
   mGnssFixValid = true;    // Used to keep track of signal loss
 
-  if (mZed->isOpened() && mZed->isPositionalTrackingEnabled()) {
+  // The positional tracking and the fusion can be restarting in the grab
+  // thread or in the module services group: skip this fix instead of blocking
+  // the default callback group
+  std::unique_lock<std::mutex> restart_lock(mPtRestartMutex, std::try_to_lock);
+  if (restart_lock.owns_lock() && mZed->isOpened() &&
+    mZed->isPositionalTrackingEnabled())
+  {
     auto ingest_error = mFusion.ingestGNSSData(gnssData);
     if (ingest_error == sl::FUSION_ERROR_CODE::SUCCESS) {
       DEBUG_STREAM_GNSS(
@@ -10966,6 +11031,11 @@ void ZedCamera::callback_gnssFix(const sensor_msgs::msg::NavSatFix::SharedPtr ms
 void ZedCamera::callback_clickedPoint(
   const geometry_msgs::msg::PointStamped::SharedPtr msg)
 {
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    return;
+  }
+
   // ----> Check for result subscribers
   size_t markerSubCount = 0;
   size_t planeSubCount = 0;
@@ -11311,6 +11381,13 @@ void ZedCamera::callback_setRoi(
 {
   (void)request_header;
 
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   RCLCPP_INFO(get_logger(), "** Set ROI service called **");
 
   if (mDepthDisabled) {
@@ -11444,6 +11521,13 @@ void ZedCamera::callback_resetRoi(
   const std::shared_ptr<std_srvs::srv::Trigger_Request> req,
   std::shared_ptr<std_srvs::srv::Trigger_Response> res)
 {
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   RCLCPP_INFO(get_logger(), "** Reset ROI service called **");
 
   if (mDepthDisabled) {
@@ -11499,7 +11583,9 @@ void ZedCamera::callback_reboot(
   // Every callback of the node that uses the camera (timers, services,
   // subscribers, parameters, diagnostic) belongs to the default mutually
   // exclusive callback group, like this one: none of them runs before this
-  // callback returns. The data threads are stopped and started again here.
+  // callback returns. The services that enable a module have their own
+  // callback group and lock `mRebootMutex` too. The data threads are stopped
+  // and started again here.
   std::lock_guard<std::mutex> lock(mRebootMutex);
 
   if (mNodeDeinitialized || mZed == nullptr) {
@@ -11668,7 +11754,10 @@ void ZedCamera::rebootCamera(std::shared_ptr<std_srvs::srv::Trigger_Response> re
   // Disable AEC_AGC and Auto Whitebalance to trigger it if user set it to
   // automatic, as at start-up
   mZed->setCameraSettings(sl::VIDEO_SETTINGS::AEC_AGC, 0);
-  mZed->setCameraSettings(sl::VIDEO_SETTINGS::WHITEBALANCE_AUTO, 0);
+  // The white balance is fixed on the ZED X HDR cameras: the ZED SDK warns if it is set
+  if (!sl_tools::isZEDXHDR(mCamRealModel)) {
+    mZed->setCameraSettings(sl::VIDEO_SETTINGS::WHITEBALANCE_AUTO, 0);
+  }
   {
     std::lock_guard<std::mutex> pt_lock(mPtMutex);
     mZed->grab();
@@ -11738,9 +11827,17 @@ bool ZedCamera::reopenCamera()
     }
 
     // Negative codes are warnings: the camera is open, with a fallback
-    if (mConnStatus <= sl::ERROR_CODE::SUCCESS) {
+    if (mConnStatus <= sl::ERROR_CODE::SUCCESS && mZed->isOpened()) {
       mConnStatus = sl::ERROR_CODE::SUCCESS;
       return true;
+    }
+    if (mConnStatus < sl::ERROR_CODE::SUCCESS) {
+      // The settings that opened the camera before the reboot do not work anymore
+      RCLCPP_ERROR_STREAM(
+        get_logger(),
+        "The camera could not be opened again (" << sl::toString(mConnStatus).c_str()
+                                                 << "). Check the ZED SDK messages above.");
+      return false;
     }
 
     const double elapsed_sec = std::chrono::duration<double>(
@@ -11834,7 +11931,12 @@ void ZedCamera::callback_toLL(
   sl::Pose map_pose;
   map_pose.pose_data.setIdentity();
   map_pose.pose_data.setTranslation(map_pt);
-  mFusion.Camera2Geo(map_pose, geo_pose);
+  {
+    // The fusion can be restarting in the grab thread or in the module
+    // services group
+    std::lock_guard<std::mutex> restart_lock(mPtRestartMutex);
+    mFusion.Camera2Geo(map_pose, geo_pose);
+  }
 
   res->ll_point.altitude = geo_pose.latlng_coordinates.getAltitude();
   res->ll_point.latitude = geo_pose.latlng_coordinates.getLatitude(false);
@@ -11875,7 +11977,12 @@ void ZedCamera::callback_fromLL(
     req->ll_point.altitude, false);
 
   sl::Pose sl_pt_cam;
-  mFusion.Geo2Camera(ll_pt, sl_pt_cam);
+  {
+    // The fusion can be restarting in the grab thread or in the module
+    // services group
+    std::lock_guard<std::mutex> restart_lock(mPtRestartMutex);
+    mFusion.Geo2Camera(ll_pt, sl_pt_cam);
+  }
 
   // the point is already in the MAP Frame as it is converted from a GeoPoint
   res->map_point.x = sl_pt_cam.getTranslation().x;

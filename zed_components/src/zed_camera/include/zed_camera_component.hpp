@@ -58,6 +58,7 @@ protected:
 
   void initParameters();
   void initServices();
+  void initModuleServices();
   void initThreads();
 
   void getDebugParams();
@@ -93,6 +94,7 @@ protected:
 
   bool startCamera();
   bool startPosTracking();
+  void clearPaths();
   bool startPosTrackingLocked();  // caller must hold mPtMutex
   bool saveAreaMemoryFile(const std::string & filePath);
   bool start3dMapping();
@@ -106,6 +108,11 @@ protected:
   bool startStreamingServer();
   void stopStreamingServer();
   void closeCamera();
+  // Executor callbacks that use the camera hold this lock: `deInitNode`, which
+  // runs outside the executor on Ctrl+C, waits for them before closing the
+  // camera. The lock is not owned when the node is shutting down: the callback
+  // must return without using the camera.
+  std::unique_lock<std::mutex> lockCameraForCallback();
   void rebootCamera(std::shared_ptr<std_srvs::srv::Trigger_Response> res);
   bool reopenCamera();
   bool isCameraListed() const;
@@ -421,6 +428,12 @@ protected:
   bool isPosTrackingRequired();
 
   void applyVideoSettings();
+  // A manual exposure, gain or white balance value switches the automatic mode
+  // off: the parameter of the automatic mode is updated from the grab thread,
+  // as it cannot be changed from the parameter callback
+  void switchAutoExpGainOff();
+  void switchAutoWBOff();
+  void syncAutoModeParams();
   // Robustly enforce a single integer video setting on the camera.
   // Writes `value` when the current value cannot be read (read error) or
   // differs from `value`. Returns false if the write failed, so the caller
@@ -438,6 +451,9 @@ protected:
   void applyZEDXSettings();
   void applyZEDXExposureSettings();
   void applyZEDXAutoExposureTimeRange();
+  // After the camera is open: the exposure time parameters are fitted to the
+  // range of the camera in its video mode
+  void fitExposureTimeToCamera();
   void applyZEDXExposureCompensation();
   void applyZEDXAnalogDigitalGain();
   void applyZEDXAutoAnalogGainRange();
@@ -895,8 +911,12 @@ private:
   bool mRemoveSatAreas = true;
 
   int mGmslExpTime = 16000;
-  int mGmslAutoExpTimeRangeMin = 28;
-  int mGmslAutoExpTimeRangeMax = 30000;
+  int mGmslAutoExpTimeRangeMin = -1;  // -1: the camera limit
+  int mGmslAutoExpTimeRangeMax = -1;
+  // Exposure time range of the camera in its video mode (us), -1 if not known
+  // (SVO, stream, simulation, USB camera)
+  int mCamExpTimeLimitMin = -1;
+  int mCamExpTimeLimitMax = -1;
   int mGmslExposureComp = 50;
   int mGmslAnalogGain = 1255;
   int mGmslAnalogGainRangeMin = 1000;
@@ -931,6 +951,9 @@ private:
   // ----> Frame IDs
   bool mStaticTfPublished = false;
   bool mStaticImuTfPublished = false;
+  // The constant transforms are published once on `/tf_static`. Only ROS 2
+  // Foxy with intra-process communication cannot: they go on `/tf` with each sample
+  bool mStaticTfAvailable = true;
 
   std::string mBaseFrameId = "";
   std::string mCenterFrameId = "";
@@ -1285,7 +1308,7 @@ private:
   rclcpp::PreShutdownCallbackHandle mPreShutdownHandle;  // Removed in the destructor
 #endif
   rclcpp::TimerBase::SharedPtr mInitTimer;
-  // ----> Fatal error: the node stops, the process keeps running (SDK-515)
+  // ----> Fatal error: the node stops, the process keeps running
   std::mutex mFatalErrMutex;
   std::atomic<bool> mFatalError{false};
   std::atomic<bool> mFatalErrorHandled{false};
@@ -1305,12 +1328,25 @@ private:
   std::mutex mRecMutex;
   std::mutex mDynParMutex;
   std::mutex mMappingMutex;
+  std::mutex mFusedPcMutex;  // Fused point cloud extraction against Spatial Mapping stop
   std::mutex mObjDetMutex;
   std::mutex mBodyTrkMutex;
   std::mutex mPcMutex;
   std::mutex mCloseCameraMutex;
   std::mutex mRebootMutex;  // Camera reboot against node shutdown
+  std::mutex mCamUseMutex;  // Executor callbacks using the camera against node shutdown
   std::mutex mPtMutex;
+  // Held during a positional tracking restart: the callbacks that feed the
+  // tracking or the fusion skip or wait for it
+  std::mutex mPtRestartMutex;
+  std::mutex mPathMutex;  // mOdomPath, mPosePath and the poses below
+  // Poses added to the paths by the path timer: copied by the grab thread after each positional
+  // tracking update, the tracking writing them under mPtMutex
+  tf2::Transform mPathOdom2BaseTransf;
+  tf2::Transform mPathMap2BaseTransf;
+  tf2::Transform mPathMap2UtmTransf;
+  rclcpp::Time mPathPoseStamp;
+  bool mPathPosesValid = false;  // false until the first update after the paths are cleared
   std::condition_variable mPcDataReadyCondVar;
   std::atomic_bool mPcDataReady;
   std::mutex mVdMutex;
@@ -1334,6 +1370,11 @@ private:
     false;    // Indicates if point cloud data are subscribed and then published
   bool mTriggerAutoExpGain = true;  // Triggered on start
   bool mTriggerAutoWB = true;       // Triggered on start
+  // The automatic mode was switched off by a manual value: its parameter must be updated
+  std::atomic<bool> mAutoExpGainParamStale{false};
+  std::atomic<bool> mAutoWBParamStale{false};
+  // An automatic exposure range limit was set to -1: its parameter must show the camera limit
+  std::atomic<bool> mAutoExpRangeParamStale{false};
   bool mCamSettingsDirty = true;    // Force initial apply on start
   bool mVideoSettingsApplyOk = true;  // Set false when a video setting could
                                       // not be applied, so that the apply is
@@ -1355,7 +1396,7 @@ private:
     sl::REGION_OF_INTEREST_AUTO_DETECTION_STATE::NOT_ENABLED;
 
   bool mAreaFileExists = false;
-  bool mResetOdomFromSrv = false;
+  std::atomic<bool> mResetOdomFromSrv{false};
   std::atomic<bool> mSpatialMappingRunning{false};
   std::atomic<bool> mObjDetRunning{false};
   std::atomic<bool> mBodyTrkRunning{false};
@@ -1495,6 +1536,10 @@ private:
   enableObjDetPtr mEnableObjDetSrv;
   enableBodyTrkPtr mEnableBodyTrkSrv;
   enableMappingPtr mEnableMappingSrv;
+  // The services that enable or disable a module can take seconds: they have
+  // their own callback group, so that the parameter services and the other
+  // callbacks of the node keep answering meanwhile
+  rclcpp::CallbackGroup::SharedPtr mModuleSrvCbGroup;
   startSvoRecSrvPtr mStartSvoRecSrv;
   stopSvoRecSrvPtr mStopSvoRecSrv;
   pauseSvoRecSrvPtr mPauseSvoRecSrv;

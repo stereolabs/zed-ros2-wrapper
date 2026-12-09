@@ -18,9 +18,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
+#include <thread>
 #include <vector>
 
 #include <sensor_msgs/image_encodings.hpp>
@@ -794,6 +798,28 @@ bool isNeuralDepthMode(sl::DEPTH_MODE mode)
          mode == sl::DEPTH_MODE::NEURAL_PLUS;
 }
 
+bool fitExposureTime(int & value, int min, int max, int limit)
+{
+  if (value <= 0) {
+    value = limit;
+    return false;
+  }
+  const int fitted = std::clamp(value, min, max);
+  const bool changed = fitted != value;
+  value = fitted;
+  return changed;
+}
+
+std::string checkExposureTime(const std::string & paramName, int value, int min, int max)
+{
+  if (min < 0 || value <= 0 || (value >= min && value <= max)) {
+    return std::string();
+  }
+  return "'" + paramName + "' must be in [" + std::to_string(min) + ", " + std::to_string(max) +
+         "] us, the exposure time range of the camera in its current video mode: " +
+         std::to_string(value) + " is not applied";
+}
+
 bool isVideoSettingRejected(sl::ERROR_CODE err)
 {
   // FAILURE: the camera refused the value (ZED SDK >= 5.6). Some cameras also
@@ -998,6 +1024,30 @@ void fillCamInfoDistortion(
       cam_info.d[i] = disto[i];
     }
   }
+}
+
+void stopProcessWithFailure()
+{
+  static std::once_flag registered;
+  std::call_once(
+    registered, []() {
+      // Registered last, so it runs first when the process ends: after the
+      // container has destroyed its nodes (or when it unloads this library,
+      // which happens after its nodes are destroyed as well), and before the
+      // static destructors of the libraries. It replaces the status of
+      // `main` and skips those destructors, which are not needed to end the
+      // process.
+      std::atexit(
+        []() {
+          std::fflush(nullptr);
+          std::_Exit(EXIT_FAILURE);
+        });
+    });
+
+  // From another thread: `rclcpp::shutdown` runs the pre-shutdown callbacks
+  // of every node of the process, which must not run inside the executor
+  // thread of the failing node
+  std::thread([]() {rclcpp::shutdown();}).detach();
 }
 
 }  // namespace sl_tools

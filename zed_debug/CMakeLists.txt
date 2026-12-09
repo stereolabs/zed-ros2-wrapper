@@ -97,6 +97,8 @@ set(CUDA_LIBRARIES CUDA::cudart)
 set(CUDA_LIBRARY_DIRS ${CUDAToolkit_LIBRARY_DIR})
 
 set(DEPENDENCIES
+    ament_index_cpp
+    class_loader
     rclcpp
     rclcpp_components
     zed_components
@@ -106,6 +108,8 @@ set(DEPENDENCIES
 find_package(ament_cmake_auto REQUIRED)
 ament_auto_find_build_dependencies()
 
+find_package(ament_index_cpp REQUIRED)
+find_package(class_loader REQUIRED)
 find_package(rcutils REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)

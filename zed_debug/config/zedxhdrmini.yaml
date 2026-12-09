@@ -10,7 +10,7 @@
           grab_frame_rate: 30 # ZED SDK internal grabbing rate (HD1536: 30, XVGA: 30, TXGA: 30)
 
         video:
-          exposure_time: 16000 # Defines the real exposure time in microseconds. Range [100-33000]. Recommended to control manual exposure (instead of `video.exposure` setting)
+          exposure_time: 16000 # Defines the real exposure time in microseconds, in the exposure time range of the camera for its video mode (logged at start). Recommended to control manual exposure (instead of `video.exposure` setting)
           analog_gain: 1255 # Defines the real analog gain (sensor) in mDB. Range [0-30000]. Recommended to control manual sensor gain (instead of `video.gain` setting)
           digital_gain: 0 # Defines the real digital gain (ISP) in mDB. Range [0-5000]. Recommended to control manual ISP gain (instead of `video.gain` setting)
 

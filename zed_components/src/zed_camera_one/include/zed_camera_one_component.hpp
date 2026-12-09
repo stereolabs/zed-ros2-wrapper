@@ -18,6 +18,8 @@
 #define ENABLE_STREAM_INPUT 1
 
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <sl/CameraOne.hpp>
 
 #include "sl_version.hpp"
@@ -82,6 +84,11 @@ protected:
 
   bool startCamera();
   void closeCamera();
+  // Executor callbacks that use the camera hold this lock: `deInitNode`, which
+  // runs outside the executor on Ctrl+C, waits for them before closing the
+  // camera. The lock is not owned when the node is shutting down: the callback
+  // must return without using the camera.
+  std::unique_lock<std::mutex> lockCameraForCallback();
   void rebootCamera(std::shared_ptr<std_srvs::srv::Trigger_Response> res);
   bool reopenCamera();
   void createZedObject();
@@ -119,6 +126,17 @@ protected:
   void applySaturationSharpnessGamma();
   void applyWhiteBalance();
   void applyExposure();
+  // Parameters updated by the grab thread to the values it applied
+  void setParametersFromGrab(const std::vector<rclcpp::Parameter> & params);
+  // After the camera is open: the exposure time parameters are fitted to the
+  // range of the camera in its video mode
+  void fitExposureTimeToCamera();
+  // Switching an automatic mode on again after a manual value, which set its
+  // range to that single value, brings back the range used before
+  void restoreAutoRange(
+    const std::string & autoName, int rangeMin, int rangeMax,
+    int restoreMin, int restoreMax,
+    const std::string & nameMin, const std::string & nameMax);
   void applyAnalogGain();
   void applyDigitalGain();
   void applyExposureCompensationAndDenoising();
@@ -202,7 +220,8 @@ protected:
   void updateSvoRecordingDiagnostics(diagnostic_updater::DiagnosticStatusWrapper & stat);
   void updateStreamingServerDiagnostics(diagnostic_updater::DiagnosticStatusWrapper & stat);
 
-  void setupGrabThreadPolicy();
+  // Applies `advanced.thread_sched_policy` to the calling thread
+  void setupThreadPolicy(const std::string & thread_name, int priority);
   void initializeGrabThreadStatus();
   bool checkGrabThreadInterruption();
   void handleDynamicSettings();
@@ -212,7 +231,11 @@ protected:
   void publishSvoClock();
   void handleStreamingServer();
   void handleSvoRecordingStatus();
+  // Retrieves the images of the frame just grabbed and hands them over to the
+  // publishing thread
   void handleImageRetrievalAndPublishing();
+  // Paces an SVO not played in real time at `general.grab_frame_rate`
+  void paceSvoPlayback(double elapsed_sec);
   // True if the frame just grabbed must be published, following
   // `general.pub_frame_rate` and `general.sync_pub_to_timestamp`
   bool isFrameToPublish();
@@ -285,6 +308,7 @@ protected:
 
   // ----> Thread functions
   void threadFunc_zedGrab();
+  void threadFunc_pubVideo();
   void threadFunc_pubSensorsData();
   // <---- Threads functions
 
@@ -296,7 +320,31 @@ private:
 
   // ----> Threads and Timers
   std::thread _grabThread;        // Main grab thread
+  std::thread _vdThread;          // Image publish thread
   std::thread _sensThread;        // Sensors data publish thread
+
+  // ----> Hand-over of the images from the grab thread to the publish thread
+  // The publish thread holds `_vdMutex` while publishing: the grab thread skips
+  // the frames that arrive meanwhile instead of waiting, so a slow publishing
+  // (compression, many subscribers) never delays the next grab. An SVO not
+  // played in real time waits instead, on `_vdDataDoneCondVar`, until the
+  // publish thread has taken the previous frame
+  std::mutex _vdMutex;
+  std::condition_variable _vdDataReadyCondVar;  // grab thread -> publish thread
+  std::condition_variable _vdDataDoneCondVar;   // publish thread -> grab thread
+  bool _vdDataReady = false;
+  // Subscribers and timestamps of the frame being published, set by the grab
+  // thread under `_vdMutex`
+  struct ImgSubs
+  {
+    size_t color = 0;
+    size_t colorRaw = 0;
+    size_t gray = 0;
+    size_t grayRaw = 0;
+  } _pubSubs;
+  sl::Timestamp _pubSdkTs = 0;
+  rclcpp::Time _pubFrameTs;
+  // <---- Hand-over of the images from the grab thread to the publish thread
 
   std::atomic<bool> _threadStop;
   std::atomic<bool> _nodeDeinitialized{false};
@@ -304,7 +352,7 @@ private:
   rclcpp::PreShutdownCallbackHandle _preShutdownHandle;  // Removed in the destructor
 #endif
   rclcpp::TimerBase::SharedPtr _initTimer;
-  // ----> Fatal error: the node stops, the process keeps running (SDK-515)
+  // ----> Fatal error: the node stops, the process keeps running
   std::mutex _fatalErrMutex;
   std::atomic<bool> _fatalError{false};
   std::atomic<bool> _fatalErrorHandled{false};
@@ -318,6 +366,7 @@ private:
   // ----> Thread Sync
   std::mutex _recMutex;
   std::mutex _rebootMutex;  // Camera reboot against node shutdown
+  std::mutex _camUseMutex;  // Executor callbacks using the camera against node shutdown
   std::mutex _grabMutex;  // SDK calls that must not overlap grab() (e.g. SVO seek)
   // <---- Thread Sync
 
@@ -441,7 +490,8 @@ private:
   // ----> Parameters
   std::string _cameraName = "zed_one";  // Name of the camera
   int _camGrabFrameRate = 30; // Grab frame rate
-  double _pubFrameRate = 0.0; // `general.pub_frame_rate`: 0 = grab rate
+  // `general.pub_frame_rate` [DYNAMIC]: 0 = grab rate. Read by the grab thread
+  std::atomic<double> _pubFrameRate{0.0};
   // `general.sync_pub_to_timestamp`: select the frames to publish on their image
   // timestamp, so GMSL cameras capturing at the same instant publish the same
   // captures. _lastPubBucket is the last published floor(ts / pub_period)
@@ -558,8 +608,12 @@ private:
 
   bool _camAutoExposure = true;
   int _camExpTime = 16666;
-  int _camAutoExpTimeRangeMin = 28;
-  int _camAutoExpTimeRangeMax = 30000;
+  int _camAutoExpTimeRangeMin = -1;  // -1: the camera limit
+  int _camAutoExpTimeRangeMax = -1;
+  // Exposure time range of the camera in its video mode (us), -1 if not known
+  // (SVO, stream, simulation)
+  int _camExpTimeLimitMin = -1;
+  int _camExpTimeLimitMax = -1;
   int _camExposureComp = 50;
   bool _camAutoAnalogGain = true;
   int _camAnalogGain = 8000;
@@ -569,6 +623,15 @@ private:
   int _camDigitalGain = 128;
   int _camAutoDigitalGainRangeMin = 1;
   int _camAutoDigitalGainRangeMax = 256;
+  // The automatic ranges brought back by restoreAutoRange(), the last ones applied
+  int _camAutoExpRangeRestoreMin = -1;
+  int _camAutoExpRangeRestoreMax = -1;
+  int _camAutoAnalogGainRangeRestoreMin = 1000;
+  int _camAutoAnalogGainRangeRestoreMax = 16000;
+  int _camAutoDigitalGainRangeRestoreMin = 1;
+  int _camAutoDigitalGainRangeRestoreMax = 256;
+  // False until the first apply: the configured ranges are kept as they are
+  bool _camVideoSettingsApplied = false;
   int _camDenoising = 50;
   int _camAEAntibanding = 1;  // 0=OFF, 1=AUTO, 2=50Hz, 3=60Hz
   int _sceneIlluminance = -1;  // Read-only, populated from SDK getCameraSettings
@@ -584,6 +647,8 @@ private:
   bool _streamMode = false;     // Expecting local streaming data?
 
   std::atomic<bool> _triggerUpdateDynParams;  // Trigger auto exposure/gain
+  // An automatic exposure range limit was set to -1: its parameter must show the camera limit
+  std::atomic<bool> _autoExpRangeParamStale{false};
 
   bool _recording = false;
   sl::RecordingStatus _recStatus = sl::RecordingStatus();
@@ -628,6 +693,9 @@ private:
 
   // ----> Frame IDs
   bool _staticImuTfPublished = false;
+  // The constant transforms are published once on `/tf_static`. Only ROS 2
+  // Foxy with intra-process communication cannot: they go on `/tf` with each sample
+  bool _staticTfAvailable = true;
   std::string _cameraLinkFrameId;
   std::string _cameraCenterFrameId;
   std::string _camImgFrameId;
@@ -664,7 +732,6 @@ private:
   sl_tools::StopWatch _grabFreqTimer;
   sl_tools::StopWatch _imuFreqTimer;
   sl_tools::StopWatch _imuTfFreqTimer;
-  sl_tools::StopWatch _imgPubFreqTimer;
   int _sysOverloadCount = 0;
 
   std::atomic<bool> _streamingServerRunning;

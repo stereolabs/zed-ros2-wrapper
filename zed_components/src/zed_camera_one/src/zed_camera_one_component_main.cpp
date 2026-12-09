@@ -28,6 +28,8 @@ using namespace std::placeholders;
 
 namespace stereolabs
 {
+// Set while the grab thread updates the parameters to the values it applied
+thread_local bool tOneMirroringAutoMode = false;
 
 ZedCameraOne::ZedCameraOne(const rclcpp::NodeOptions & options)
 : Node("zed_node_one", options),
@@ -37,7 +39,6 @@ ZedCameraOne::ZedCameraOne(const rclcpp::NodeOptions & options)
   _grabFreqTimer(get_clock()),
   _imuFreqTimer(get_clock()),
   _imuTfFreqTimer(get_clock()),
-  _imgPubFreqTimer(get_clock()),
   _frameTimestamp(TIMEZERO_ROS),
   _lastTs_imu(TIMEZERO_ROS),
   _lastSeenTs_imu(TIMEZERO_ROS),
@@ -189,9 +190,7 @@ void ZedCameraOne::callback_fatalError()
     RCLCPP_ERROR(
       get_logger(),
       "Stopping the process ('general.exit_on_failure' is true).");
-    // From another thread: `rclcpp::shutdown` runs the pre-shutdown callbacks
-    // of every node of the process, which must not run inside this executor
-    std::thread([]() {rclcpp::shutdown();}).detach();
+    sl_tools::stopProcessWithFailure();
   } else {
     RCLCPP_ERROR(
       get_logger(),
@@ -231,6 +230,16 @@ void ZedCameraOne::deInitNode()
   }
   DEBUG_STREAM_COMM("... grab thread stopped");
 
+  DEBUG_STREAM_COMM("Waiting for image publish thread...");
+  try {
+    if (_vdThread.joinable()) {
+      _vdThread.join();
+    }
+  } catch (std::system_error & e) {
+    DEBUG_STREAM_COMM("Image publish thread joining exception: " << e.what());
+  }
+  DEBUG_STREAM_COMM("... image publish thread stopped");
+
   DEBUG_STREAM_COMM("Waiting for sensors thread...");
   try {
     if (_sensThread.joinable()) {
@@ -243,10 +252,24 @@ void ZedCameraOne::deInitNode()
   // <---- Verify that all the threads are not active
 
   // ----> Close the ZED camera
-  closeCamera();
+  {
+    // Waits for the executor callback that is using the camera, if any: the
+    // callbacks started from now on see `_nodeDeinitialized` and do not use it
+    std::lock_guard<std::mutex> cam_lock(_camUseMutex);
+    closeCamera();
+  }
   // <---- Close the ZED camera
 
   _clockSub.reset();
+}
+
+std::unique_lock<std::mutex> ZedCameraOne::lockCameraForCallback()
+{
+  std::unique_lock<std::mutex> lock(_camUseMutex);
+  if (_nodeDeinitialized || _zed == nullptr) {
+    lock.unlock();
+  }
+  return lock;
 }
 
 void ZedCameraOne::closeCamera()
@@ -714,9 +737,11 @@ void ZedCameraOne::getCameraInfoParams()
       " * Camera framerate: ", false, 15,
       120);
   }
+  double pub_frame_rate = _pubFrameRate;
   sl_tools::getParam(
-    shared_from_this(), "general.pub_frame_rate", _pubFrameRate, _pubFrameRate,
-    " * Publish framerate [Hz]: ", false, 0.0, 120.0);
+    shared_from_this(), "general.pub_frame_rate", pub_frame_rate, pub_frame_rate,
+    " * Publish framerate [Hz]: ", true, 0.0, 120.0);
+  _pubFrameRate = pub_frame_rate;
   sl_tools::getParam(
     shared_from_this(), "general.sync_pub_to_timestamp", _syncPubToTs, _syncPubToTs,
     " * Sync publishing to HW timestamp: ");
@@ -1250,9 +1275,17 @@ void ZedCameraOne::setupTf2()
   _tfBroadcaster = std::make_unique<tf2_ros::TransformBroadcaster>(this);
 
   _staticImuTfPublished = false;
-  if (!_usingIPC) {
+  // The static broadcaster works with intra-process communication: it
+  // disables it for `/tf_static` (Humble), or the transient local durability
+  // is supported in intra-process (Jazzy and newer). Not with Foxy.
+#ifdef FOUND_FOXY
+  _staticTfAvailable = !_usingIPC;
+#else
+  _staticTfAvailable = true;
+#endif
+  if (_staticTfAvailable) {
     _staticTfBroadcaster = std::make_unique<tf2_ros::StaticTransformBroadcaster>(this);
-  } else {  // Cannot use TRANSIENT_LOCAL with intra-process comms
+  } else {
     _staticTfBroadcaster.reset();
   }
 }
@@ -1322,6 +1355,15 @@ void ZedCameraOne::setZedInitParams()
   _initParams.camera_image_flip = sl::FLIP_MODE::OFF;
   _initParams.coordinate_system = ROS_COORDINATE_SYSTEM;
   _initParams.coordinate_units = ROS_MEAS_UNITS;
+  // 'QHDPLUS' exists only in HDR mode: without HDR, the ZED SDK changes the
+  // mode and does not open the camera
+  if (_camResol == sl::RESOLUTION::QHDPLUS && !_enableHDR) {
+    RCLCPP_WARN(
+      get_logger(),
+      "'general.grab_resolution' QHDPLUS is only available in HDR mode: HDR is enabled "
+      "although 'video.enable_hdr' is false.");
+    _enableHDR = true;
+  }
   _initParams.enable_hdr = _enableHDR;
   if (!_opencvCalibFile.empty()) {
     _initParams.optional_opencv_calibration_file = _opencvCalibFile.c_str();
@@ -1371,10 +1413,17 @@ bool ZedCameraOne::openZedCamera()
 #endif
 
   // Negative codes are warnings: the camera is open, but with a fallback.
-  // Retrying `open()` would fail on an already opened camera.
+  // Retrying `open()` would fail on an already opened camera. A warning can
+  // also come with a camera that is not open: that is a failure,
+  // the negative code is kept and not retried.
   auto openCamera = [this]() {
       _connStatus = _zed->open(_initParams);
-      if (_connStatus < sl::ERROR_CODE::SUCCESS) {
+      if (_connStatus < sl::ERROR_CODE::SUCCESS && !_zed->isOpened()) {
+        RCLCPP_ERROR_STREAM(
+          get_logger(),
+          "The camera could not be opened with the requested settings (" << sl::toString(
+            _connStatus).c_str() << "). Check the ZED SDK messages above.");
+      } else if (_connStatus < sl::ERROR_CODE::SUCCESS) {
         RCLCPP_WARN_STREAM(
           get_logger(),
           "Camera opened with a warning (" << sl::toString(
@@ -1456,6 +1505,8 @@ bool ZedCameraOne::openZedCamera()
 #if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 53
       if (err == sl::ERROR_CODE::CAMERA_EXCEEDS_BANDWIDTH) {return false;}
 #endif
+      // A warning with a camera that is not open: the settings do not work
+      if (err < sl::ERROR_CODE::SUCCESS) {return false;}
       return err != sl::ERROR_CODE::INVALID_CALIBRATION_FILE;
     };
 
@@ -1592,9 +1643,9 @@ void ZedCameraOne::processCameraInformation()
   }
   // 0 or more than the grab rate: publish every grabbed frame
   if (_pubFrameRate <= 0.0 || _pubFrameRate > _camGrabFrameRate) {
-    _pubFrameRate = _camGrabFrameRate;
+    _pubFrameRate = static_cast<double>(_camGrabFrameRate);
   }
-  RCLCPP_INFO_STREAM(get_logger(), " * Publishing framerate: " << _pubFrameRate << " Hz");
+  RCLCPP_INFO_STREAM(get_logger(), " * Publishing framerate: " << _pubFrameRate.load() << " Hz");
 
   cuCtxGetDevice(&_gpuId);
   RCLCPP_INFO_STREAM(get_logger(), "ZED SDK running on GPU #" << _gpuId);
@@ -1622,6 +1673,8 @@ void ZedCameraOne::processCameraInformation()
   RCLCPP_INFO_STREAM(
     get_logger(), " * Camera Model  -> "
       << sl::toString(_camRealModel).c_str());
+
+  fitExposureTimeToCamera();
   _camSerialNumber = camInfo.serial_number;
   RCLCPP_INFO_STREAM(get_logger(), " * Serial Number -> " << _camSerialNumber);
 
@@ -1753,7 +1806,12 @@ void ZedCameraOne::initThreadsAndTimers()
   // Start sensor thread
   _sensThread = std::thread(&ZedCameraOne::threadFunc_pubSensorsData, this);
 
-  // Start grab thread
+  // Start the image publish thread, then the grab thread that feeds it
+  {
+    std::lock_guard<std::mutex> lock(_vdMutex);
+    _vdDataReady = false;
+  }
+  _vdThread = std::thread(&ZedCameraOne::threadFunc_pubVideo, this);
   _grabThread = std::thread(&ZedCameraOne::threadFunc_zedGrab, this);
 }
 
@@ -1767,6 +1825,12 @@ void ZedCameraOne::callback_updateDiagnostic(
     stat.summaryf(
       diagnostic_msgs::msg::DiagnosticStatus::ERROR,
       "Node stopped: %s", _fatalErrReason.c_str());
+    return;
+  }
+
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    stat.summary(diagnostic_msgs::msg::DiagnosticStatus::WARN, "Node shutting down");
     return;
   }
 
@@ -2028,11 +2092,69 @@ ZedCameraOne::callback_dynamicParamChange(
 
   DEBUG_STREAM_COMM("Modifying " << parameters.size() << " parameters");
 
+  // An exposure time outside the range of the camera is refused before anything changes
+  for (const auto & param : parameters) {
+    const std::string & name = param.get_name();
+    // An automatic mode requested after the manual value wins over the update of the grab thread
+    if (tOneMirroringAutoMode && param.get_type() == rclcpp::ParameterType::PARAMETER_BOOL) {
+      const bool * current = nullptr;
+      if (name == "video.auto_exposure") {
+        current = &_camAutoExposure;
+      } else if (name == "video.auto_analog_gain") {
+        current = &_camAutoAnalogGain;
+      } else if (name == "video.auto_digital_gain") {
+        current = &_camAutoDigitalGain;
+      } else if (name == "video.auto_whitebalance") {
+        current = &_camAutoWB;
+      }
+      if (current && param.as_bool() != *current) {
+        result.successful = false;
+        result.reason = name + " changed meanwhile, the newer value is kept";
+        DEBUG_STREAM_COMM(result.reason);
+        return result;
+      }
+    }
+    if ((name == "video.exposure_time" || name == "video.auto_exposure_time_range_min" ||
+      name == "video.auto_exposure_time_range_max") &&
+      param.get_type() == rclcpp::ParameterType::PARAMETER_INTEGER)
+    {
+      result.reason = sl_tools::checkExposureTime(
+        name, static_cast<int>(param.as_int()), _camExpTimeLimitMin, _camExpTimeLimitMax);
+      if (!result.reason.empty()) {
+        result.successful = false;
+        RCLCPP_WARN_STREAM(get_logger(), result.reason);
+        return result;
+      }
+    }
+  }
+
   for (const auto & param : parameters) {
     DEBUG_STREAM_COMM("Param #" << count << ": " << param.get_name());
     count++;
 
     std::string param_name = param.get_name();
+
+    if (param_name == "general.pub_frame_rate") {
+      if (param.get_type() != rclcpp::ParameterType::PARAMETER_DOUBLE) {
+        result.successful = false;
+        result.reason = param_name + " must be a double";
+        RCLCPP_WARN_STREAM(get_logger(), result.reason);
+        break;
+      }
+      double value = param.as_double();
+      if (value < 0.0 || value > _camGrabFrameRate) {
+        result.successful = false;
+        result.reason = param_name + " must be >= 0 and <= `general.grab_frame_rate` (0 = no limit)";
+        RCLCPP_WARN_STREAM(get_logger(), result.reason);
+        break;
+      }
+      if (value <= 0.0) {
+        value = static_cast<double>(_camGrabFrameRate);
+      }
+      _pubFrameRate = value;
+      DEBUG_STREAM_COMM(" * " << param_name << " changed to " << value);
+      continue;
+    }
 
     if (param_name == "sensors.sensors_pub_rate") {
       double value = param.as_double();
@@ -2228,9 +2350,19 @@ bool ZedCameraOne::handleExposure(
     }
     return true;
   } else if (param_name == "video.auto_exposure_time_range_min") {
-    if (updateIntParam(param_name, param.as_int(), _camAutoExpTimeRangeMin)) {
+    // -1: the camera limit, applied as the camera minimum when the camera range is known
+    int value = static_cast<int>(param.as_int());
+    if (_camExpTimeLimitMin > 0) {
+      sl_tools::fitExposureTime(value, _camExpTimeLimitMin, _camExpTimeLimitMax, _camExpTimeLimitMin);
+    }
+    if (value != param.as_int()) {
+      // The parameter must show the value in use instead of -1
+      _autoExpRangeParamStale = true;
+    }
+    if (updateIntParam(param_name, value, _camAutoExpTimeRangeMin)) {
       count_ok++;
-      if (_camAutoExpTimeRangeMin != _camAutoExpTimeRangeMax) {
+      // A single value is a manual exposure; -1 is the camera limit
+      if (_camAutoExpTimeRangeMin <= 0 || _camAutoExpTimeRangeMin != _camAutoExpTimeRangeMax) {
         updateBoolParam("video.auto_exposure", true, _camAutoExposure);
       } else {
         updateBoolParam("video.auto_exposure", false, _camAutoExposure);
@@ -2239,9 +2371,19 @@ bool ZedCameraOne::handleExposure(
     }
     return true;
   } else if (param_name == "video.auto_exposure_time_range_max") {
-    if (updateIntParam(param_name, param.as_int(), _camAutoExpTimeRangeMax)) {
+    // -1: the camera limit, applied as the camera maximum when the camera range is known
+    int value = static_cast<int>(param.as_int());
+    if (_camExpTimeLimitMin > 0) {
+      sl_tools::fitExposureTime(value, _camExpTimeLimitMin, _camExpTimeLimitMax, _camExpTimeLimitMax);
+    }
+    if (value != param.as_int()) {
+      // The parameter must show the value in use instead of -1
+      _autoExpRangeParamStale = true;
+    }
+    if (updateIntParam(param_name, value, _camAutoExpTimeRangeMax)) {
       count_ok++;
-      if (_camAutoExpTimeRangeMin != _camAutoExpTimeRangeMax) {
+      // A single value is a manual exposure; -1 is the camera limit
+      if (_camAutoExpTimeRangeMin <= 0 || _camAutoExpTimeRangeMin != _camAutoExpTimeRangeMax) {
         updateBoolParam("video.auto_exposure", true, _camAutoExposure);
       } else {
         updateBoolParam("video.auto_exposure", false, _camAutoExposure);
@@ -2421,13 +2563,15 @@ void ZedCameraOne::initPublishers()
   // ----> Camera/imu transform message
   if (_publishSensImuTransf) {
     std::string cam_imu_tr_topic = _topicRoot + "left_cam_imu_transform";
+    // Published once, with TRANSIENT_LOCAL durability: the intra-process
+    // communication is disabled for this topic, as it does not support this
+    // durability on all the ROS 2 distributions
     auto qos = _qos;
-    if (!_usingIPC) {
-      // Use TRANSIENT_LOCAL durability if not using intra-process comms
-      qos = qos.durability(rclcpp::DurabilityPolicy::TransientLocal);
-    }
+    qos = qos.durability(rclcpp::DurabilityPolicy::TransientLocal);
+    auto pub_opt = _pubOpt;
+    pub_opt.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
     _pubCamImuTransf = create_publisher<geometry_msgs::msg::TransformStamped>(
-      cam_imu_tr_topic, qos, _pubOpt);
+      cam_imu_tr_topic, qos, pub_opt);
 
     RCLCPP_INFO_STREAM(
       get_logger(), "  * Advertised on topic: "
@@ -2536,7 +2680,7 @@ void ZedCameraOne::threadFunc_zedGrab()
   // system monitors
   pthread_setname_np(pthread_self(), (get_name() + std::string("_zedGrab")).c_str());
 
-  setupGrabThreadPolicy();
+  setupThreadPolicy("GRAB", _threadPrioGrab);
 
   initializeGrabThreadStatus();
 
@@ -2589,7 +2733,12 @@ void ZedCameraOne::threadFunc_zedGrab()
         handleImageRetrievalAndPublishing();
       }
 
-      _elabPeriodMean_sec->addValue(grabElabTimer.toc());
+      const double elab_sec = grabElabTimer.toc();
+      _elabPeriodMean_sec->addValue(elab_sec);
+
+      if (!_svoPause) {
+        paceSvoPlayback(elab_sec);
+      }
     } catch (rclcpp::exceptions::ParameterNotDeclaredException & ex) {
       RCLCPP_ERROR_STREAM(get_logger(), "ParameterNotDeclaredException: " << ex.what());
       continue;
@@ -2614,10 +2763,10 @@ void ZedCameraOne::threadFunc_zedGrab()
 
 // Helper functions for threadFunc_zedGrab
 
-void ZedCameraOne::setupGrabThreadPolicy()
+void ZedCameraOne::setupThreadPolicy(const std::string & thread_name, int priority)
 {
   if (_changeThreadSched) {
-    DEBUG_STREAM_ADV("Grab thread settings");
+    DEBUG_STREAM_ADV(thread_name << " thread settings");
     if (_debugAdvanced) {
       int policy;
       sched_param par;
@@ -2627,7 +2776,7 @@ void ZedCameraOne::setupGrabThreadPolicy()
             << std::strerror(errno));
       } else {
         DEBUG_STREAM_ADV(
-          " * Default GRAB thread (#"
+          " * Default " << thread_name << " thread (#"
             << pthread_self() << ") settings - Policy: "
             << sl_tools::threadSched2Str(policy).c_str()
             << " - Priority: " << par.sched_priority);
@@ -2637,7 +2786,7 @@ void ZedCameraOne::setupGrabThreadPolicy()
     sched_param par;
     par.sched_priority =
       (_threadSchedPolicy == "SCHED_FIFO" || _threadSchedPolicy == "SCHED_RR") ?
-      _threadPrioGrab :
+      priority :
       0;
     int policy = SCHED_OTHER;
     if (_threadSchedPolicy == "SCHED_BATCH") {
@@ -2660,7 +2809,7 @@ void ZedCameraOne::setupGrabThreadPolicy()
             << std::strerror(errno));
       } else {
         DEBUG_STREAM_ADV(
-          " * New GRAB thread (#"
+          " * New " << thread_name << " thread (#"
             << pthread_self() << ") settings - Policy: "
             << sl_tools::threadSched2Str(policy).c_str()
             << " - Priority: " << par.sched_priority);
@@ -2696,6 +2845,25 @@ void ZedCameraOne::handleDynamicSettings()
   if (!_svoMode && (!_simMode || SIM_VIDEO_SETTINGS) && _triggerUpdateDynParams.exchange(false)) {
     applyDynamicSettings();
   }
+
+  // A limit of the automatic exposure range set to -1 at runtime: the parameter shows the camera
+  // limit in use, as at start
+  if (_autoExpRangeParamStale.exchange(false)) {
+    std::vector<rclcpp::Parameter> shown;
+    const std::pair<const char *, int> limits[] = {
+      {"video.auto_exposure_time_range_min", _camAutoExpTimeRangeMin},
+      {"video.auto_exposure_time_range_max", _camAutoExpTimeRangeMax}};
+    for (const auto & limit : limits) {
+      // Only a parameter still at -1: a newer value set meanwhile is kept
+      if (limit.second > 0 && get_parameter(limit.first).as_int() < 0) {
+        shown.emplace_back(limit.first, limit.second);
+      }
+    }
+    if (!shown.empty()) {
+      set_parameters(shown);
+      DEBUG_STREAM_COMM("Automatic exposure range parameters updated to the camera limits in use");
+    }
+  }
 }
 
 void ZedCameraOne::updateGrabFrequency()
@@ -2708,7 +2876,7 @@ void ZedCameraOne::updateGrabFrequency()
 bool ZedCameraOne::performCameraGrab()
 {
   // Serialized with the SDK calls of the service threads (SVO seek): running
-  // them concurrently corrupts the SVO reader state (SDK-517)
+  // them concurrently corrupts the SVO reader state
   {
     std::lock_guard<std::mutex> grab_lock(_grabMutex);
     _grabStatus = _zed->grab();
@@ -2805,7 +2973,9 @@ bool ZedCameraOne::performCameraGrab()
 
 bool ZedCameraOne::isFrameToPublish()
 {
-  if (_pubFrameRate <= 0.0 || _pubFrameRate >= _camGrabFrameRate) {
+  // Read once: `general.pub_frame_rate` can be changed at runtime
+  const double pub_rate = _pubFrameRate;
+  if (pub_rate <= 0.0 || pub_rate >= _camGrabFrameRate) {
     return true;
   }
 
@@ -2815,7 +2985,7 @@ bool ZedCameraOne::isFrameToPublish()
     // all select the same captures. The raw image timestamp is used: the
     // published one can include a per-process clock offset and half of each
     // camera's exposure, which would make the cameras select different frames.
-    const int64_t period_ns = static_cast<int64_t>(1.0e9 / _pubFrameRate);
+    const int64_t period_ns = static_cast<int64_t>(1.0e9 / pub_rate);
     const int64_t img_ts_ns = static_cast<int64_t>(
       _zed->getTimestamp(sl::TIME_REFERENCE::IMAGE).getNanoseconds());
     const int64_t bucket = img_ts_ns / period_ns;
@@ -2830,12 +3000,26 @@ bool ZedCameraOne::isFrameToPublish()
   // `pub_frame_rate` / `grab_frame_rate` of them, evenly spread, also when
   // the ratio is not an integer. Counting frames instead of measuring time
   // keeps the grab jitter out and also suits an SVO not played in real time.
-  _pubDecimAccum += _pubFrameRate / _camGrabFrameRate;
+  _pubDecimAccum += pub_rate / _camGrabFrameRate;
   if (_pubDecimAccum < 1.0) {
     return false;
   }
   _pubDecimAccum -= 1.0;
   return true;
+}
+
+void ZedCameraOne::paceSvoPlayback(double elapsed_sec)
+{
+  // A live camera is paced by `grab()`; an SVO not played in real time is read
+  // as fast as possible, so it is slowed down to `general.grab_frame_rate`
+  if (!_svoMode || _svoRealtime || _camGrabFrameRate <= 0) {
+    return;
+  }
+  const double period_sec = 1.0 / _camGrabFrameRate;
+  if (elapsed_sec < period_sec) {
+    rclcpp::sleep_for(
+      std::chrono::microseconds(static_cast<int64_t>((period_sec - elapsed_sec) * 1e6)));
+  }
 }
 
 void ZedCameraOne::updateFrameTimestamp()
@@ -3089,6 +3273,13 @@ void ZedCameraOne::callback_enableStreaming(
 {
   (void)request_header;
 
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   if (req->data) {
     if (_streamingServerRunning) {
       RCLCPP_WARN(get_logger(), "A Streaming Server is already running");
@@ -3134,6 +3325,13 @@ void ZedCameraOne::callback_startSvoRec(
   std::shared_ptr<zed_msgs::srv::StartSvoRec_Response> res)
 {
   (void)request_header;
+
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   RCLCPP_INFO(get_logger(), "** Start SVO Recording service called **");
 
@@ -3240,6 +3438,13 @@ void ZedCameraOne::callback_stopSvoRec(
   (void)request_header;
   (void)req;
 
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   RCLCPP_INFO(get_logger(), "** Stop SVO Recording service called **");
 
   std::lock_guard<std::mutex> lock(_recMutex);
@@ -3264,6 +3469,13 @@ void ZedCameraOne::callback_pauseSvoRec(
   std::shared_ptr<std_srvs::srv::SetBool_Response> res)
 {
   (void)request_header;
+
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   RCLCPP_INFO_STREAM(
     get_logger(),
@@ -3294,6 +3506,13 @@ void ZedCameraOne::callback_pauseSvoInput(
   std::shared_ptr<std_srvs::srv::Trigger_Response> res)
 {
   (void)request_header;
+
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
 
   RCLCPP_INFO(get_logger(), "** Pause SVO Input service called **");
 
@@ -3336,6 +3555,13 @@ void ZedCameraOne::callback_setSvoFrame(
 {
   (void)request_header;
 
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    res->message = "The node is shutting down.";
+    res->success = false;
+    return;
+  }
+
   RCLCPP_INFO(get_logger(), "** Set SVO Frame service called **");
 
   constexpr double SVO_FRAME_SET_MIN_INTERVAL =
@@ -3372,7 +3598,7 @@ void ZedCameraOne::callback_setSvoFrame(
     return;
   }
 
-  // Guard the SDK call against a concurrent grab() in the grab thread (SDK-517)
+  // Guard the SDK call against a concurrent grab() in the grab thread
   {
     std::lock_guard<std::mutex> grab_lock(_grabMutex);
     _zed->setSVOPosition(frame);
@@ -3484,7 +3710,7 @@ void ZedCameraOne::rebootCamera(std::shared_ptr<std_srvs::srv::Trigger_Response>
 
   // ----> Stop the data threads
   _threadStop = true;
-  for (std::thread * th : {&_grabThread, &_sensThread}) {
+  for (std::thread * th : {&_grabThread, &_vdThread, &_sensThread}) {
     try {
       if (th->joinable()) {
         th->join();
@@ -3623,9 +3849,17 @@ bool ZedCameraOne::reopenCamera()
     _connStatus = listed ? _zed->open(_initParams) : sl::ERROR_CODE::CAMERA_NOT_DETECTED;
 
     // Negative codes are warnings: the camera is open, with a fallback
-    if (_connStatus <= sl::ERROR_CODE::SUCCESS) {
+    if (_connStatus <= sl::ERROR_CODE::SUCCESS && _zed->isOpened()) {
       _connStatus = sl::ERROR_CODE::SUCCESS;
       return true;
+    }
+    if (_connStatus < sl::ERROR_CODE::SUCCESS) {
+      // The settings that opened the camera before the reboot do not work anymore
+      RCLCPP_ERROR_STREAM(
+        get_logger(),
+        "The camera could not be opened again (" << sl::toString(_connStatus).c_str()
+                                                 << "). Check the ZED SDK messages above.");
+      return false;
     }
 
     const double elapsed_sec = std::chrono::duration<double>(

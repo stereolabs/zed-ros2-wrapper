@@ -14,7 +14,7 @@
         general:
             camera_timeout_sec: 5 # Seconds between two attempts to open the camera at start-up
             camera_max_reconnect: 5 # Attempts to open the camera at start-up. The camera is also waited for 'camera_timeout_sec' x 'camera_max_reconnect' seconds when it is disconnected while running and after a reboot; if it does not come back, the node stops (see 'exit_on_failure')
-            exit_on_failure: false # Overwritten by the launch file ('true': the debug process runs this node only). What happens when the node fails for good (camera that cannot be opened or that does not come back, invalid configuration): 'true' stops the whole process, so that a supervisor can restart it; 'false' stops this node only, and the other nodes of its container keep running.
+            exit_on_failure: false # Overwritten by the launch file ('true': the debug process runs this node only). What happens when the node fails for good (camera that cannot be opened or that does not come back, invalid configuration): 'true' stops the whole process with exit status 1, so that a supervisor can restart it; 'false' stops this node only, and the other nodes of its container keep running.
             serial_number: 0 # overwritten by launch file
             bus_type: 'AUTO' # Bus searched when the camera is selected with 'camera_id': 'AUTO' (default, any bus), 'GMSL', 'MIPI' (camera on a MIPI capture card, e.g. a ZED X One Core) or 'HOLOSCAN' (camera behind a Holoscan sensor bridge, Camera-over-Ethernet) [ZED SDK >= 5.5 for 'MIPI' and 'HOLOSCAN']. The ZED SDK matches the bus type against the camera transport exactly, so a value other than 'AUTO' hides the cameras reached over another bus. Ignored when the camera is selected with 'serial_number'
             pub_resolution: "CUSTOM" # The resolution used for output. 'NATIVE' to use the same `general.grab_resolution` - `CUSTOM` to apply the `general.pub_downscale_factor` downscale factory to reduce bandwidth in transmission
@@ -47,9 +47,9 @@
             auto_whitebalance: true # [DYNAMIC]
             whitebalance_temperature: 42 # [DYNAMIC] - [28,65] x100 - works only if `auto_whitebalance` is false
             auto_exposure: true # [DYNAMIC] - Enables or disables auto exposure control. false: manual, true: auto
-            exposure_time: 16000 # [DYNAMIC] - Defines the real exposure time in microseconds. Recommended to control manual exposure (instead of `video.exposure` setting)          
-            auto_exposure_time_range_min: 28 # [DYNAMIC] - Defines the minimum range of exposure auto control in micro seconds
-            auto_exposure_time_range_max: 30000 # [DYNAMIC] - Defines the maximum range of exposure auto control in micro seconds
+            exposure_time: 16000 # [DYNAMIC] - Defines the real exposure time in microseconds, in the exposure time range of the camera for its video mode (logged at start). Recommended to control manual exposure (instead of `video.exposure` setting)          
+            auto_exposure_time_range_min: -1 # [DYNAMIC] - Minimum exposure time of the auto exposure, in microseconds. -1: the camera minimum. The range depends on the camera and its video mode (logged at start): a value outside it is brought back to it
+            auto_exposure_time_range_max: -1 # [DYNAMIC] - Maximum exposure time of the auto exposure, in microseconds. -1: the camera maximum, at most one frame period
             exposure_compensation: 50 # [DYNAMIC] - Defines the Exposure-target compensation made after auto exposure. Reduces the overall illumination target by factor of F-stops. Values range is [0 - 100], -1 to leave the camera value unchanged. 50 means no compensation
             auto_analog_gain: true # [DYNAMIC] - Enables or disables auto gain control. false: manual, true: auto
             analog_gain: 1255 # [DYNAMIC] - Defines the real analog gain (sensor) in mDB. Range [1000-16000]. Recommended to control manual sensor gain (instead of `video.gain` setting)

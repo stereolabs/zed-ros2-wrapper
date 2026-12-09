@@ -12,9 +12,47 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <ament_index_cpp/get_resource.hpp>
+#include <class_loader/class_loader.hpp>
 #include <rclcpp/rclcpp.hpp>
-#include <zed_components/zed_camera_component.hpp>
-#include <zed_components/zed_camera_one_component.hpp>
+#include <rclcpp_components/node_factory.hpp>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <memory>
+#include <sstream>
+#include <string>
+
+namespace
+{
+// Path of the library that registers `plugin` in the `rclcpp_components`
+// index of the `zed_components` package, empty if not found
+std::string componentLibrary(const std::string & plugin)
+{
+  std::string content;
+  std::string base_path;
+  if (!ament_index_cpp::get_resource(
+      "rclcpp_components", "zed_components", content, &base_path))
+  {
+    return "";
+  }
+  std::istringstream lines(content);
+  std::string line;
+  while (std::getline(lines, line)) {
+    const auto sep = line.find(';');
+    if (sep == std::string::npos || line.substr(0, sep) != plugin) {
+      continue;
+    }
+    std::filesystem::path lib = line.substr(sep + 1);
+    if (lib.is_relative()) {
+      lib = std::filesystem::path(base_path) / lib;
+    }
+    return lib.string();
+  }
+  return "";
+}
+}  // namespace
 
 int main(int argc, char ** argv)
 {
@@ -38,23 +76,49 @@ int main(int argc, char ** argv)
     }
   }
 
-  // Create the appropriate ZED camera node (monocular or stereo)
-  rclcpp::Node::SharedPtr zed_component;
-  if (monocular_mode) {
-    RCLCPP_INFO(
+  // Create the appropriate ZED camera node (monocular or stereo) through the
+  // factory that `zed_components` registers, as a component container does.
+  // The node must be allocated by the library that defines it: its class
+  // members depend on the optional transports found when `zed_components` was
+  // built (CUDA buffers, point cloud transport, NITROS), so an object created
+  // here from the headers has another layout, and the constructor writes past
+  // its end.
+  const std::string plugin =
+    monocular_mode ? "stereolabs::ZedCameraOne" : "stereolabs::ZedCamera";
+  RCLCPP_INFO_STREAM(
+    rclcpp::get_logger("zed_debug_proc"),
+    "Debugging " << (monocular_mode ? "ZED Camera One (monocular)" : "ZED Camera (stereo)")
+                 << " node...");
+
+  const std::string library = componentLibrary(plugin);
+  if (library.empty()) {
+    RCLCPP_FATAL_STREAM(
       rclcpp::get_logger("zed_debug_proc"),
-      "Debugging ZED Camera One (monocular) node...");
-    zed_component = std::make_shared<stereolabs::ZedCameraOne>(options);
-  } else {
-    RCLCPP_INFO(
+      "Component '" << plugin << "' not found in the 'zed_components' package. "
+                    "Source the workspace where it is installed.");
+    rclcpp::shutdown();
+    return EXIT_FAILURE;
+  }
+
+  // Declared before the node: the library must stay loaded until the node is destroyed
+  std::unique_ptr<class_loader::ClassLoader> loader;
+  rclcpp_components::NodeInstanceWrapper zed_component;
+  try {
+    loader = std::make_unique<class_loader::ClassLoader>(library);
+    const auto factory = loader->createInstance<rclcpp_components::NodeFactory>(
+      "rclcpp_components::NodeFactoryTemplate<" + plugin + ">");
+    zed_component = factory->create_node_instance(options);
+  } catch (const std::exception & e) {
+    RCLCPP_FATAL_STREAM(
       rclcpp::get_logger("zed_debug_proc"),
-      "Debugging ZED Camera (stereo) node...");
-    zed_component = std::make_shared<stereolabs::ZedCamera>(options);
+      "Cannot create the '" << plugin << "' node from '" << library << "': " << e.what());
+    rclcpp::shutdown();
+    return EXIT_FAILURE;
   }
 
   // Create single-threaded executor and spin the node
   rclcpp::executors::SingleThreadedExecutor executor;
-  executor.add_node(zed_component);
+  executor.add_node(zed_component.get_node_base_interface());
   executor.spin();
 
   // Shutdown ROS 2

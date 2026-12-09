@@ -1,12 +1,46 @@
 LATEST CHANGES
 ==============
 
-v5.6.1-dev
+v5.6.1
 ----------
 
+New Features
+~~~~~~~~~~~~
+
+- `general.pub_frame_rate` of the mono node is now a dynamic parameter: the publishing rate of the images can be changed at runtime, as in the stereo node.
+- New `zed_isaac_ros5_april_tag` example in `zed-ros2-examples` for Isaac ROS 5 (ROS 2 Lyrical, JetPack 7): AprilTag detection with a ZED stereo or mono camera, the images reaching the Isaac ROS AprilTag node over the CUDA zero-copy transport. The Isaac ROS 3 example `zed_isaac_ros_april_tag` is kept for JetPack 6.
+
+Upgrades
+~~~~~~~~
+
+- With `general.exit_on_failure: true`, a node that fails for good (camera that cannot be opened or that does not come back, invalid configuration) now ends its process with exit status 1 instead of 0, so that a supervisor can tell a failure from a requested stop. The nodes of the process are still stopped normally first. Stereo and mono nodes.
+- With intra-process communication (`enable_ipc:=true`), the constant transforms (camera center to left and right camera, camera to IMU) are now published once on `/tf_static`, as without it (except with ROS 2 Foxy), instead of on `/tf` with each frame or IMU sample. The `left_cam_imu_transform` topic is also published once, with transient local durability. Stereo and mono nodes.
+- The mono node publishes its images from a separate thread, as the stereo node does: a slow publishing (image compression, many subscribers) no longer delays the next grab, which keeps the grab rate and the latency of the published images. With `general.pub_frame_rate` lower than `general.grab_frame_rate`, the camera can run at its highest frame rate for the lowest latency while the images are published at a lower rate.
+- An SVO not played in real time (`svo.svo_realtime: false`) is now read by the mono node at `general.grab_frame_rate` also when no node subscribes to the images.
+
+Bug fixes
+~~~~~~~~~
+
+- Fixed the `left_cam_imu_transform` topic (`sensors.publish_cam_imu_transf: true`) being published with each IMU sample instead of once when `sensors.publish_imu_tf` is `false`, the launch default. Stereo and mono nodes.
+- Fixed the mono node never publishing the `left_cam_imu_transform` topic (`sensors.publish_cam_imu_transf: true`) when no node subscribed to it at start: the message is now kept for the subscribers that come later.
+- Fixed the mono node switching an automatic mode (`video.auto_exposure`, `video.auto_analog_gain`, `video.auto_digital_gain`, `video.auto_whitebalance`) off again when it was switched on right after a manual value. The newer request is now kept, as in the stereo node.
+- Fixed the `~/path_map` and `~/path_odom` topics of the stereo node possibly holding a pose that mixed two camera frames, or a pose from before a positional tracking reset. Each pose of the paths now has the timestamp of its camera frame.
+- Fixed body tracking never publishing on `~/body_trk/skeletons`, and spatial mapping publishing an always empty `~/mapping/fused_cloud`, when no node subscribed to a depth topic and the positional tracking did not need the depth (`pos_tracking.pos_tracking_mode: 'GEN_3'`, or the default `'AUTO'` with ZED SDK 5.6). The depth is now always computed while body tracking or spatial mapping runs, as for object detection (#467).
+- Fixed the debug process of `zed_camera_debug.launch.py` (`zed_debug_proc`) corrupting its memory when `zed_components` was built with the CUDA zero-copy transport, point cloud transport or NITROS: it crashed when the node stopped (`free(): invalid next size`) and the launch did not end. The node is now created as in a component container.
+- Fixed the mono node crashing at start with a ZED X One 4K at `general.grab_resolution: 'QHDPLUS'` when `video.enable_hdr` is `false`. This resolution is only available in HDR mode: HDR is now enabled with a warning. The stereo and mono nodes also stop with an error, instead of crashing, when the camera does not open with the requested settings. The `virtual.yaml` comment now lists the resolutions a virtual stereo camera accepts: the 4K resolutions of the ZED X One 4K are not among them.
+- Fixed a possible crash of the stereo and mono nodes on Ctrl+C when a service, a subscriber or a timer used the camera while the node was closing it. The calls received while the node shuts down now return an error.
+- Enabling `debug.debug_camera_controls` no longer stops the stereo node when the camera does not report one of its settings: the setting is logged as not available.
+- Fixed the stereo node not answering its parameter and other service requests for about 1 s, and longer with several cameras, while the `~/reset_pos_tracking` or `~/set_pose` service restarted the positional tracking, or while the `~/save_area_memory` service exported the area file. While the tracking restarts, the motion prior and GNSS samples received are skipped.
+- Fixed the stereo node not answering its parameter and other service requests while the `~/enable_obj_det`, `~/enable_body_trk` or `~/enable_mapping` service was starting or stopping the module, which can take several seconds. These three services now run in their own callback group.
 - Fixed the stereo node publishing, on a topic that a node starts subscribing to while other image or depth topics are published, one empty image or one image from a previous subscription with the current timestamp. All the image, depth, depth info, confidence and disparity topics were affected.
 - Fixed the stereo node publishing, on a depth, depth info, confidence, disparity, colorized depth or point cloud topic that a node starts subscribing to, data of an older frame with the current timestamp, when no other node was using the depth: the depth of the frame was not computed. These topics are now published from the first frame whose depth is computed.
 - Fixed the stereo node publishing the same image on the left and right image topics with the CUDA zero-copy transport (`general.buffer_backend: 'cuda'`, ROS 2 Lyrical), when the GPU is busy (#464). The images, depth maps and point clouds are now retrieved on the default CUDA stream of the ZED SDK, as in the mono node. `general.buffer_backend: 'cpu'` was not affected.
+- Fixed the exposure time parameters not following the exposure range of the camera (stereo and mono): `video.exposure_time`, `video.auto_exposure_time_range_min` and `video.auto_exposure_time_range_max` now accept the whole range of the camera in its video mode, logged at start, up to about 66 ms at 15 fps depending on the camera, where the mono node stopped at 30 ms. A configured value outside it is brought back to it at start, with a warning (for `video.exposure_time`, only when the manual exposure is used), and the parameter shows the value in use; at runtime it is refused, and the reason gives the range. The default automatic range is now `-1`, the full range of the camera, instead of `[28, 30000]`; `-1` can also be set at runtime, and the parameter then shows the camera limit in use.
+- Fixed the mono node replacing the configured automatic ranges (`video.auto_exposure_time_range_*`, `video.auto_analog_gain_range_*`, `video.auto_digital_gain_range_*`) with fixed values at start. Switching an automatic mode on again after a manual value now brings back the range used before.
+- Fixed the stereo node keeping `video.auto_exposure_gain` (or `video.auto_whitebalance`) at `true` after a manual exposure, gain or white balance value had switched the automatic mode off. The parameter now shows `false`; set it to `true` to switch the automatic mode on again.
+- Fixed the `zed_tutorial_pos_tracking` tutorial and the `zed_aruco_localization` example of `zed-ros2-examples` not building with ROS 2 Lyrical, which removed the deprecated `.h` headers of `tf2`.
+- Fixed the multi-camera launch files of `zed-ros2-examples` (`zed_multi_camera.launch.py`, also in the Isaac ROS 3 example) starting the camera nodes with a single-threaded executor: the parameter and other service requests of a camera waited up to about 1 s while a module started or the positional tracking restarted. The container now uses a multi-threaded executor for each node, as `zed_camera.launch.py` does; with ROS 2 Lyrical it no longer uses `component_container_isolated`, which is deprecated there.
+- Fixed the Isaac ROS 3 AprilTag example of `zed-ros2-examples` (`zed_isaac_ros_april_tag.launch.py`) configuring an image size different from the published one, which crashed the container (`Pool block too small`): `HD1200` was set as 1280x720, `general.grab_resolution: 'AUTO'` and the ZED X One and ZED X HDR resolutions stopped the launch with an error, and a resolution the camera does not support or a fractional `general.pub_downscale_factor` gave a wrong size. The size now follows the ZED node rules for every camera model (zed-ros2-examples#59).
 
 v5.6.0
 ------

@@ -28,6 +28,8 @@ std::mutex g_it_pub_init_mutex;
 
 namespace stereolabs
 {
+// Set while the grab thread updates the parameters to the values it applied
+extern thread_local bool tOneMirroringAutoMode;
 
 void ZedCameraOne::getVideoParams()
 {
@@ -66,19 +68,22 @@ void ZedCameraOne::getVideoParams()
     _camAutoExposure, _camAutoExposure,
     " * Auto Exposure: ", true);
   _camDynParMapChanged["video.auto_exposure"] = true;
+  // The exposure time range depends on the camera model and its video mode: these limits cover
+  // every camera, the range of the open camera is checked by fitExposureTimeToCamera()
   sl_tools::getParam(
     shared_from_this(), "video.exposure_time", _camExpTime,
-    _camExpTime, " * Exposure (us): ", true, 28, 30000);
+    _camExpTime, " * Exposure (us): ", true, 1, sl_tools::EXPOSURE_TIME_PARAM_MAX);
   _camDynParMapChanged["video.exposure_time"] = true;
+  // -1: the camera limit
   sl_tools::getParam(
     shared_from_this(), "video.auto_exposure_time_range_min",
     _camAutoExpTimeRangeMin, _camAutoExpTimeRangeMin,
-    " * Auto Exp Time Min (us): ", true, 28, 30000);
+    " * Auto Exp Time Min (us): ", true, -1, sl_tools::EXPOSURE_TIME_PARAM_MAX);
   _camDynParMapChanged["video.auto_exposure_time_range_min"] = true;
   sl_tools::getParam(
     shared_from_this(), "video.auto_exposure_time_range_max",
     _camAutoExpTimeRangeMax, _camAutoExpTimeRangeMax,
-    " * Auto Exp Time Max (us): ", true, 28, 30000);
+    " * Auto Exp Time Max (us): ", true, -1, sl_tools::EXPOSURE_TIME_PARAM_MAX);
   _camDynParMapChanged["video.auto_exposure_time_range_max"] = true;
   sl_tools::getParam(
     shared_from_this(), "video.exposure_compensation",
@@ -491,25 +496,110 @@ bool ZedCameraOne::areImageTopicsSubscribed()
 void ZedCameraOne::handleImageRetrievalAndPublishing()
 {
   _imageSubscribed = areImageTopicsSubscribed();
-  if (_imageSubscribed) {
-    DEBUG_STREAM_VD("Retrieving video data");
-
-    // Retrieve on GPU the images published with the CUDA transport
-    bool gpu = _cudaBufferActive;
-#ifdef FOUND_ISAAC_ROS_NITROS
-    if (!_nitrosDisabled) {
-      gpu = true;
-    }
-#endif
-    retrieveImages(gpu);
-    publishImages();
-    _videoPublishing = true;
-  } else {
+  if (!_imageSubscribed) {
     _videoPublishing = false;
 
-    // Publish camera infos even if no video/depth subscribers are present
-    publishCameraInfos();
+    // Publish camera infos even if no video/depth subscribers are present. The
+    // camera info messages are shared with the publish thread: skipped while it
+    // is still publishing the last images
+    std::unique_lock<std::mutex> vd_lock(_vdMutex, std::try_to_lock);
+    if (vd_lock.owns_lock()) {
+      publishCameraInfos();
+    }
+    return;
   }
+
+  std::unique_lock<std::mutex> vd_lock(_vdMutex, std::defer_lock);
+  if (_svoMode && !_svoRealtime) {
+    // An SVO not played in real time publishes every selected frame: wait for
+    // the previous one to be published. Taking the mutex is not enough, the
+    // grab thread can get it back before the publish thread wakes up
+    vd_lock.lock();
+    while (_vdDataReady && !_threadStop && rclcpp::ok()) {
+      // The timeout checks the stop request
+      _vdDataDoneCondVar.wait_for(vd_lock, std::chrono::milliseconds(500));
+    }
+    if (_vdDataReady) {
+      // Stopping: the publish thread no longer takes the frames
+      return;
+    }
+  } else if (!vd_lock.try_lock()) {
+    // The previous frame is still being published: skip this one instead of
+    // delaying the next grab
+    if (_syncPubToTs) {
+      rclcpp::Clock steady_clock(RCL_STEADY_TIME);
+      RCLCPP_WARN_THROTTLE(
+        get_logger(), steady_clock, 5000.0,
+        "Synchronized publishing: images skipped because the previous ones "
+        "were still being published. Reduce 'general.pub_frame_rate' if it "
+        "happens often.");
+    }
+    DEBUG_VD("Image skipped: the previous one is still being published");
+    return;
+  }
+
+  // The images of this frame are retrieved and published for these values
+  _pubSubs.color = _colorSubCount;
+  _pubSubs.colorRaw = _colorRawSubCount;
+  _pubSubs.gray = _graySubCount;
+  _pubSubs.grayRaw = _grayRawSubCount;
+  _pubSdkTs = _sdkGrabTS;
+  _pubFrameTs = _frameTimestamp;
+
+  DEBUG_STREAM_VD("Retrieving video data");
+
+  // Retrieve on GPU the images published with the CUDA transport
+  bool gpu = _cudaBufferActive;
+#ifdef FOUND_ISAAC_ROS_NITROS
+  if (!_nitrosDisabled) {
+    gpu = true;
+  }
+#endif
+  retrieveImages(gpu);
+  _videoPublishing = true;
+
+  // Hand the images over to the publish thread
+  _vdDataReady = true;
+  vd_lock.unlock();
+  _vdDataReadyCondVar.notify_one();
+}
+
+void ZedCameraOne::threadFunc_pubVideo()
+{
+  DEBUG_STREAM_VD("Image publish thread started");
+
+  // Set the name of the thread for easier identification in system monitors
+  pthread_setname_np(pthread_self(), (get_name() + std::string("_pubVideo")).c_str());
+
+  setupThreadPolicy("IMAGE PUBLISH", _threadPrioGrab);
+
+  std::unique_lock<std::mutex> lock(_vdMutex);
+
+  while (!_threadStop && rclcpp::ok()) {
+    // Woken up by the grab thread; the timeout checks the stop request
+    if (!_vdDataReadyCondVar.wait_for(
+        lock, std::chrono::milliseconds(500),
+        [this]() {return _vdDataReady || _threadStop.load();}))
+    {
+      continue;
+    }
+    if (_threadStop) {
+      break;
+    }
+
+    try {
+      publishImages();
+    } catch (const std::exception & e) {
+      RCLCPP_ERROR_STREAM(get_logger(), "Exception while publishing the images: " << e.what());
+    } catch (...) {
+      rcutils_reset_error();
+      DEBUG_STREAM_VD("threadFunc_pubVideo: Generic exception.");
+    }
+    _vdDataReady = false;
+    _vdDataDoneCondVar.notify_one();
+  }
+
+  DEBUG_STREAM_VD("Image publish thread finished");
 }
 
 void ZedCameraOne::retrieveImages(bool gpu)
@@ -518,7 +608,7 @@ void ZedCameraOne::retrieveImages(bool gpu)
 
   // ----> Retrieve all required data
   DEBUG_VD("Retrieving Image Data");
-  if (_colorSubCount > 0) {
+  if (_pubSubs.color > 0) {
     retrieved |=
       (sl::ERROR_CODE::SUCCESS ==
       _zed->retrieveImage(
@@ -534,7 +624,7 @@ void ZedCameraOne::retrieveImages(bool gpu)
         _sdkGrabTS.getNanoseconds() <<
         " nsec");
   }
-  if (_colorRawSubCount > 0) {
+  if (_pubSubs.colorRaw > 0) {
     retrieved |= (sl::ERROR_CODE::SUCCESS ==
       _zed->retrieveImage(
         _matColorRaw,
@@ -549,7 +639,7 @@ void ZedCameraOne::retrieveImages(bool gpu)
         " retrieved - timestamp: " << _sdkGrabTS.getNanoseconds() <<
         " nsec");
   }
-  if (_graySubCount > 0) {
+  if (_pubSubs.gray > 0) {
     retrieved |= (sl::ERROR_CODE::SUCCESS ==
       _zed->retrieveImage(
         _matGray, sl::VIEW::LEFT_GRAY,
@@ -559,7 +649,7 @@ void ZedCameraOne::retrieveImages(bool gpu)
         _sdkGrabTS.getNanoseconds() <<
         " nsec");
   }
-  if (_grayRawSubCount > 0) {
+  if (_pubSubs.grayRaw > 0) {
     retrieved |=
       (sl::ERROR_CODE::SUCCESS ==
       _zed->retrieveImage(
@@ -582,18 +672,18 @@ void ZedCameraOne::publishImages()
   sl_tools::StopWatch vdElabTimer(get_clock());
   vdElabTimer.tic();
 
-  if (_sdkGrabTS.getNanoseconds() == _lastTs_grab.getNanoseconds()) {
+  if (_pubSdkTs.getNanoseconds() == _lastTs_grab.getNanoseconds()) {
     DEBUG_VD("publishImages: ignoring not update data");
     DEBUG_STREAM_VD(
       "Latest Ts: " << _lastTs_grab.getNanoseconds()
                     << " - New Ts: "
-                    << _sdkGrabTS.getNanoseconds());
+                    << _pubSdkTs.getNanoseconds());
     return;
   }
 
-  if (_sdkGrabTS.data_ns != 0) {
+  if (_pubSdkTs.data_ns != 0) {
     double period_sec =
-      static_cast<double>(_sdkGrabTS.data_ns - _lastTs_grab.data_ns) / 1e9;
+      static_cast<double>(_pubSdkTs.data_ns - _lastTs_grab.data_ns) / 1e9;
     DEBUG_STREAM_VD(
       "IMAGE PUB LAST PERIOD: " << period_sec << " sec @"
                                 << 1. / period_sec << " Hz");
@@ -604,16 +694,16 @@ void ZedCameraOne::publishImages()
         << _imagePeriodMean_sec->getAvg() << " sec @"
         << 1. / _imagePeriodMean_sec->getAvg() << " Hz");
   }
-  _lastTs_grab = _sdkGrabTS;
+  _lastTs_grab = _pubSdkTs;
 
   rclcpp::Time timeStamp;
   if (_svoMode || _simMode) {
     // Replayed and simulated frames are stamped by `updateFrameTimestamp()`,
     // which is the only place that knows whether the SVO/simulation clock has
     // to replace the SDK timestamp.
-    timeStamp = _frameTimestamp;
+    timeStamp = _pubFrameTs;
   } else {
-    timeStamp = sl_tools::slTime2Ros(_sdkGrabTS, get_clock()->get_clock_type());
+    timeStamp = sl_tools::slTime2Ros(_pubSdkTs, get_clock()->get_clock_type());
   }
 
   publishColorImage(timeStamp);
@@ -621,26 +711,17 @@ void ZedCameraOne::publishImages()
   publishGrayImage(timeStamp);
   publishGrayRawImage(timeStamp);
 
+  // The frames to publish are selected by the grab thread
+  // (`general.pub_frame_rate`): no pacing here
   _imageElabMean_sec->addValue(vdElabTimer.toc());
-
-  double vd_period_usec = 1e6 / _camGrabFrameRate;
-  double elapsed_usec = _imgPubFreqTimer.toc() * 1e6;
-
-  if (elapsed_usec < vd_period_usec) {
-    rclcpp::sleep_for(
-      std::chrono::microseconds(
-        static_cast<int>(vd_period_usec - elapsed_usec)));
-  }
-
-  _imgPubFreqTimer.tic();
 
   DEBUG_VD("=== Video and Depth topics published === ");
 }
 
 void ZedCameraOne::publishColorImage(const rclcpp::Time & timeStamp)
 {
-  if (_colorSubCount > 0) {
-    DEBUG_STREAM_VD("_colorSubCount: " << _colorSubCount);
+  if (_pubSubs.color > 0) {
+    DEBUG_STREAM_VD("_colorSubCount: " << _pubSubs.color);
     if (_nitrosDisabled) {
       publishImageWithInfo(
         _matColor, _pubIpcColorImg, _pubColorImg, _pubColorImgInfo, _pubColorImgInfoTrans,
@@ -660,8 +741,8 @@ void ZedCameraOne::publishColorImage(const rclcpp::Time & timeStamp)
 
 void ZedCameraOne::publishColorRawImage(const rclcpp::Time & timeStamp)
 {
-  if (_colorRawSubCount > 0) {
-    DEBUG_STREAM_VD("_colorRawSubCount: " << _colorRawSubCount);
+  if (_pubSubs.colorRaw > 0) {
+    DEBUG_STREAM_VD("_colorRawSubCount: " << _pubSubs.colorRaw);
     if (_nitrosDisabled) {
       publishImageWithInfo(
         _matColorRaw, _pubIpcColorRawImg, _pubColorRawImg, _pubColorRawImgInfo,
@@ -681,8 +762,8 @@ void ZedCameraOne::publishColorRawImage(const rclcpp::Time & timeStamp)
 
 void ZedCameraOne::publishGrayImage(const rclcpp::Time & timeStamp)
 {
-  if (_graySubCount > 0) {
-    DEBUG_STREAM_VD("_graySubCount: " << _graySubCount);
+  if (_pubSubs.gray > 0) {
+    DEBUG_STREAM_VD("_graySubCount: " << _pubSubs.gray);
     if (_nitrosDisabled) {
       publishImageWithInfo(
         _matGray, _pubIpcGrayImg, _pubGrayImg, _pubGrayImgInfo, _pubGrayImgInfoTrans,
@@ -702,8 +783,8 @@ void ZedCameraOne::publishGrayImage(const rclcpp::Time & timeStamp)
 
 void ZedCameraOne::publishGrayRawImage(const rclcpp::Time & timeStamp)
 {
-  if (_grayRawSubCount > 0) {
-    DEBUG_STREAM_VD("_grayRawSubCount: " << _grayRawSubCount);
+  if (_pubSubs.grayRaw > 0) {
+    DEBUG_STREAM_VD("_grayRawSubCount: " << _pubSubs.grayRaw);
     if (_nitrosDisabled) {
       publishImageWithInfo(
         _matGrayRaw, _pubIpcGrayRawImg, _pubGrayRawImg, _pubGrayRawImgInfo,
@@ -901,6 +982,7 @@ void ZedCameraOne::applyDynamicSettings()
   applyAnalogGain();
   applyDigitalGain();
   applyExposureCompensationAndDenoising();
+  _camVideoSettingsApplied = true;
 
   DEBUG_COMM("Settings yet to apply: ");
   int count = 0;
@@ -1019,6 +1101,15 @@ void ZedCameraOne::applySaturationSharpnessGamma()
 }
 
 // Helper function for white balance
+void ZedCameraOne::setParametersFromGrab(const std::vector<rclcpp::Parameter> & params)
+{
+  // The parameters show the values the grab thread applied: an automatic mode changed meanwhile by
+  // a parameter request is kept (see `callback_dynamicParamChange`)
+  tOneMirroringAutoMode = true;
+  set_parameters(params);
+  tOneMirroringAutoMode = false;
+}
+
 void ZedCameraOne::applyWhiteBalance()
 {
   setVideoSetting(sl::VIDEO_SETTINGS::WHITEBALANCE_AUTO, _camAutoWB, "video.auto_whitebalance");
@@ -1026,24 +1117,77 @@ void ZedCameraOne::applyWhiteBalance()
     setVideoSetting(
       sl::VIDEO_SETTINGS::WHITEBALANCE_TEMPERATURE, _camWBTemp * 100,
       "video.whitebalance_temperature");
-    set_parameter(rclcpp::Parameter("video.auto_whitebalance", false));
+    setParametersFromGrab({rclcpp::Parameter("video.auto_whitebalance", false)});
   } else {
     _camDynParMapChanged["video.whitebalance_temperature"] = false;
   }
 }
 
 // Helper function for exposure
+void ZedCameraOne::fitExposureTimeToCamera()
+{
+  const bool live = !_svoMode && !_streamMode && !_simMode;
+  if (!sl_tools::getExposureTimeRange(
+      *_zed, live, _camExpTimeLimitMin,
+      _camExpTimeLimitMax))
+  {
+    // A bound of -1 is sent as it is: the ZED SDK, or the stream sender, uses the camera limit
+    _camAutoExpRangeRestoreMin = _camAutoExpTimeRangeMin;
+    _camAutoExpRangeRestoreMax = _camAutoExpTimeRangeMax;
+    return;
+  }
+  const int lo = _camExpTimeLimitMin;
+  const int hi = _camExpTimeLimitMax;
+  RCLCPP_INFO_STREAM(
+    get_logger(), " * Exposure time range of the camera: [" << lo << ", " << hi << "] us");
+
+  // `warn`: false when the value is not used, so that a default value outside the range of a
+  // fast video mode (e.g. 16000 us at 120 fps) is fitted silently
+  auto fit = [&](const std::string & name, int & value, int limit, bool warn) {
+      const int configured = value;
+      if (sl_tools::fitExposureTime(value, lo, hi, limit) && warn) {
+        RCLCPP_WARN_STREAM(
+          get_logger(), "'" << name << "' (" << configured
+                            << " us) is outside the exposure time range of the camera in its video mode, ["
+                            << lo << ", " << hi << "] us: " << value << " us is used.");
+      }
+      // The parameter shows the value in use (the parameter callback is not set yet)
+      set_parameter(rclcpp::Parameter(name, value));
+    };
+  // The exposure time is used only with the manual exposure
+  fit("video.exposure_time", _camExpTime, lo, !_camAutoExposure);
+  fit("video.auto_exposure_time_range_min", _camAutoExpTimeRangeMin, lo, true);
+  fit("video.auto_exposure_time_range_max", _camAutoExpTimeRangeMax, hi, true);
+
+  const bool range = _camAutoExpTimeRangeMin < _camAutoExpTimeRangeMax;
+  _camAutoExpRangeRestoreMin = range ? _camAutoExpTimeRangeMin : lo;
+  _camAutoExpRangeRestoreMax = range ? _camAutoExpTimeRangeMax : hi;
+}
+
+void ZedCameraOne::restoreAutoRange(
+  const std::string & autoName, int rangeMin, int rangeMax,
+  int restoreMin, int restoreMax,
+  const std::string & nameMin, const std::string & nameMax)
+{
+  // At start the configured range is kept, whatever it is
+  if (!_camVideoSettingsApplied || !_camDynParMapChanged[autoName] ||
+    rangeMin <= 0 || rangeMin != rangeMax)
+  {
+    return;
+  }
+  set_parameters({rclcpp::Parameter(nameMin, restoreMin), rclcpp::Parameter(nameMax, restoreMax)});
+  DEBUG_STREAM_COMM(
+    "'" << autoName << "' on again: range restored to [" << restoreMin << "," << restoreMax <<
+      "]");
+}
+
 void ZedCameraOne::applyExposure()
 {
   if (_camAutoExposure) {
-    if (_camDynParMapChanged["video.auto_exposure"]) {
-      set_parameters(
-        {
-          rclcpp::Parameter("video.auto_exposure_time_range_min", 28),
-          rclcpp::Parameter("video.auto_exposure_time_range_max", 30000)
-        });
-      DEBUG_STREAM_COMM("Forced exposure range to [" << 28 << "," << 30000 << "]");
-    }
+    restoreAutoRange(
+      "video.auto_exposure", _camAutoExpTimeRangeMin, _camAutoExpTimeRangeMax,
+      _camAutoExpRangeRestoreMin, _camAutoExpRangeRestoreMax,
+      "video.auto_exposure_time_range_min", "video.auto_exposure_time_range_max");
     DEBUG_STREAM_COMM(
       "Set video.auto_exposure to "
         << (_camAutoExposure ? "TRUE" : "FALSE"));
@@ -1051,7 +1195,7 @@ void ZedCameraOne::applyExposure()
     setVideoSetting(
       sl::VIDEO_SETTINGS::EXPOSURE_TIME, _camExpTime,
       "video.exposure_time");
-    set_parameters(
+    setParametersFromGrab(
       {
         rclcpp::Parameter("video.auto_exposure", false),
         rclcpp::Parameter("video.auto_exposure_time_range_min", _camExpTime),
@@ -1071,8 +1215,9 @@ void ZedCameraOne::applyExposure()
       "video.auto_exposure_time_range_min",
       "video.auto_exposure_time_range_max"))
   {
-    if (_camAutoExpTimeRangeMin == _camAutoExpTimeRangeMax) {
-      set_parameters(
+    // A single value is a manual exposure; -1 is the camera limit
+    if (_camAutoExpTimeRangeMin > 0 && _camAutoExpTimeRangeMin == _camAutoExpTimeRangeMax) {
+      setParametersFromGrab(
         {
           rclcpp::Parameter("video.auto_exposure", false),
           rclcpp::Parameter("video.exposure_time", _camAutoExpTimeRangeMin)
@@ -1081,8 +1226,10 @@ void ZedCameraOne::applyExposure()
         "Forced video.auto_exposure to false and video.exposure_time to " <<
           _camAutoExpTimeRangeMin);
     } else {
-      set_parameter(rclcpp::Parameter("video.auto_exposure", true));
+      setParametersFromGrab({rclcpp::Parameter("video.auto_exposure", true)});
       DEBUG_STREAM_COMM("Forced video.auto_exposure to true");
+      _camAutoExpRangeRestoreMin = _camAutoExpTimeRangeMin;
+      _camAutoExpRangeRestoreMax = _camAutoExpTimeRangeMax;
     }
   }
 }
@@ -1091,21 +1238,17 @@ void ZedCameraOne::applyExposure()
 void ZedCameraOne::applyAnalogGain()
 {
   if (_camAutoAnalogGain) {
-    if (_camDynParMapChanged["video.auto_analog_gain"]) {
-      set_parameters(
-        {
-          rclcpp::Parameter("video.auto_analog_gain_range_min", 1000),
-          rclcpp::Parameter("video.auto_analog_gain_range_max", 16000)
-        });
-      DEBUG_STREAM_COMM("Forced analog gain range to [" << 1000 << "," << 16000 << "]");
-    }
+    restoreAutoRange(
+      "video.auto_analog_gain", _camAutoAnalogGainRangeMin, _camAutoAnalogGainRangeMax,
+      _camAutoAnalogGainRangeRestoreMin, _camAutoAnalogGainRangeRestoreMax,
+      "video.auto_analog_gain_range_min", "video.auto_analog_gain_range_max");
     DEBUG_STREAM_COMM(
       "Set video.auto_analog_gain to "
         << (_camAutoAnalogGain ? "TRUE" : "FALSE"));
   } else {
     setVideoSetting(
       sl::VIDEO_SETTINGS::ANALOG_GAIN, _camAnalogGain, "video.analog_gain");
-    set_parameters(
+    setParametersFromGrab(
       {
         rclcpp::Parameter("video.auto_analog_gain", false),
         rclcpp::Parameter("video.auto_analog_gain_range_min", _camAnalogGain),
@@ -1126,7 +1269,7 @@ void ZedCameraOne::applyAnalogGain()
       "video.auto_analog_gain_range_max"))
   {
     if (_camAutoAnalogGainRangeMin == _camAutoAnalogGainRangeMax) {
-      set_parameters(
+      setParametersFromGrab(
         {
           rclcpp::Parameter("video.auto_analog_gain", false),
           rclcpp::Parameter("video.analog_gain", _camAutoAnalogGainRangeMin)
@@ -1135,8 +1278,10 @@ void ZedCameraOne::applyAnalogGain()
         "Forced video.auto_analog_gain to false and video.analog_gain to " <<
           _camAutoAnalogGainRangeMin);
     } else {
-      set_parameter(rclcpp::Parameter("video.auto_analog_gain", true));
+      setParametersFromGrab({rclcpp::Parameter("video.auto_analog_gain", true)});
       DEBUG_STREAM_COMM("Forced video.auto_analog_gain to true");
+      _camAutoAnalogGainRangeRestoreMin = _camAutoAnalogGainRangeMin;
+      _camAutoAnalogGainRangeRestoreMax = _camAutoAnalogGainRangeMax;
     }
   }
 }
@@ -1145,21 +1290,17 @@ void ZedCameraOne::applyAnalogGain()
 void ZedCameraOne::applyDigitalGain()
 {
   if (_camAutoDigitalGain) {
-    if (_camDynParMapChanged["video.auto_digital_gain"]) {
-      set_parameters(
-        {
-          rclcpp::Parameter("video.auto_digital_gain_range_min", 1),
-          rclcpp::Parameter("video.auto_digital_gain_range_max", 256)
-        });
-      DEBUG_STREAM_COMM("Forced digital gain range to [" << 1 << "," << 256 << "]");
-    }
+    restoreAutoRange(
+      "video.auto_digital_gain", _camAutoDigitalGainRangeMin, _camAutoDigitalGainRangeMax,
+      _camAutoDigitalGainRangeRestoreMin, _camAutoDigitalGainRangeRestoreMax,
+      "video.auto_digital_gain_range_min", "video.auto_digital_gain_range_max");
     DEBUG_STREAM_COMM(
       "Set video.auto_digital_gain to "
         << (_camAutoDigitalGain ? "TRUE" : "FALSE"));
   } else {
     setVideoSetting(
       sl::VIDEO_SETTINGS::DIGITAL_GAIN, _camDigitalGain, "video.digital_gain");
-    set_parameters(
+    setParametersFromGrab(
       {
         rclcpp::Parameter("video.auto_digital_gain", false),
         rclcpp::Parameter("video.auto_digital_gain_range_min", _camDigitalGain),
@@ -1180,7 +1321,7 @@ void ZedCameraOne::applyDigitalGain()
       "video.auto_digital_gain_range_max"))
   {
     if (_camAutoDigitalGainRangeMin == _camAutoDigitalGainRangeMax) {
-      set_parameters(
+      setParametersFromGrab(
         {
           rclcpp::Parameter("video.auto_digital_gain", false),
           rclcpp::Parameter("video.digital_gain", _camAutoDigitalGainRangeMin)
@@ -1189,8 +1330,10 @@ void ZedCameraOne::applyDigitalGain()
         "Forced video.auto_digital_gain to false and video.digital_gain to " <<
           _camAutoDigitalGainRangeMin);
     } else {
-      set_parameter(rclcpp::Parameter("video.auto_digital_gain", true));
+      setParametersFromGrab({rclcpp::Parameter("video.auto_digital_gain", true)});
       DEBUG_STREAM_COMM("Forced video.auto_digital_gain to true");
+      _camAutoDigitalGainRangeRestoreMin = _camAutoDigitalGainRangeMin;
+      _camAutoDigitalGainRangeRestoreMax = _camAutoDigitalGainRangeMax;
     }
   }
 }

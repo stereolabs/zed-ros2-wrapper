@@ -240,10 +240,10 @@ bool ZedCameraOne::waitForSensorSubscribers()
     _sensSubCountLastCheck = sub_count_now;
     _sensSubCountInit = true;
   }
-  // The camera to IMU transform is sent once, or with each sample when the
-  // intra-process communication is used (no static TF)
+  // The camera to IMU transform is sent once, or with each sample when no
+  // static TF is available
   const bool imu_transf_needed = (_publishSensImuTF || _publishSensImuTransf) &&
-    (_usingIPC || !_staticImuTfPublished);
+    (!_staticTfAvailable || !_staticImuTfPublished);
   if (!_imuPublishing && !imu_transf_needed) {
     rclcpp::sleep_for(200ms);
     return false;
@@ -293,6 +293,11 @@ void ZedCameraOne::startTempPubTimer()
 
 void ZedCameraOne::callback_pubTemp()
 {
+  auto cam_lock = lockCameraForCallback();
+  if (!cam_lock.owns_lock()) {
+    return;
+  }
+
   DEBUG_STREAM_ONCE_SENS("Temperatures callback called");
 
   if (_grabStatus != sl::ERROR_CODE::SUCCESS) {
@@ -666,7 +671,7 @@ void ZedCameraOne::publishImuFrameAndTopic()
     return;
   }
 
-  if (!_usingIPC && _staticImuTfPublished) {
+  if (_staticTfAvailable && _staticImuTfPublished) {
     DEBUG_ONCE_TF(
       "Static Imu TF and Transient Local message already published");
     return;
@@ -693,13 +698,9 @@ void ZedCameraOne::publishImuFrameAndTopic()
   // ----> Publish CAM/IMU Transform
   if (_publishSensImuTransf) {
     try {
-      size_t sub_count = 0;
+      // Published once with TRANSIENT_LOCAL durability, also without
+      // subscribers: the subscribers that come later receive it
       if (_pubCamImuTransf) {
-        sub_count = _pubCamImuTransf->get_subscription_count();
-        DEBUG_STREAM_SENS("Camera-IMU Transform subscribers: " << static_cast<int>(sub_count));
-      }
-
-      if (sub_count && _pubCamImuTransf) {
         _pubCamImuTransf->publish(std::move(cameraImuTransfMsg));
       }
     } catch (const std::system_error & e) {
@@ -712,6 +713,8 @@ void ZedCameraOne::publishImuFrameAndTopic()
 
   // ----> Broadcast CAM/IMU TF
   if (!_publishSensImuTF) {
+    // Only the transient local message is required: it is published once too
+    _staticImuTfPublished = true;
     return;
   }
 
@@ -730,7 +733,7 @@ void ZedCameraOne::publishImuFrameAndTopic()
   transformStamped->transform.translation.y = sl_tr.y;
   transformStamped->transform.translation.z = sl_tr.z;
 
-  if (_usingIPC) {
+  if (!_staticTfAvailable) {
     _tfBroadcaster->sendTransform(*transformStamped);
     DEBUG_STREAM_TF(
       "Broadcasted new dynamic transform: "

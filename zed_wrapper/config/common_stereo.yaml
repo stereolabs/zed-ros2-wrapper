@@ -26,7 +26,7 @@
         general:
             camera_timeout_sec: 5 # Seconds between two attempts to open the camera at start-up
             camera_max_reconnect: 5 # Attempts to open the camera at start-up. The camera is also waited for 'camera_timeout_sec' x 'camera_max_reconnect' seconds when it is disconnected while running and after a reboot; if it does not come back, the node stops (see 'exit_on_failure')
-            exit_on_failure: false # Overwritten by the launch file. What happens when the node fails for good (camera that cannot be opened or that does not come back, invalid configuration): 'true' stops the whole process, so that a supervisor can restart it; 'false' stops this node only, and the other nodes of its container keep running. 'zed_camera.launch.py' sets it to 'true' when it creates the container and to 'false' when the node is loaded in an existing container ('container_name')
+            exit_on_failure: false # Overwritten by the launch file. What happens when the node fails for good (camera that cannot be opened or that does not come back, invalid configuration): 'true' stops the whole process with exit status 1, so that a supervisor can restart it; 'false' stops this node only, and the other nodes of its container keep running. 'zed_camera.launch.py' sets it to 'true' when it creates the container and to 'false' when the node is loaded in an existing container ('container_name')
             camera_flip: false
             self_calib: true # Enable the self-calibration process at camera opening. See https://www.stereolabs.com/docs/api/structsl_1_1InitParameters.html#affeaa06cfc1d849e311e484ceb8edcc5
             serial_number: 0 # overwritten by launch file

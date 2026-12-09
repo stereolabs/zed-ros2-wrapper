@@ -32,6 +32,11 @@ namespace
 // of this component type in the same process.
 std::mutex g_it_pub_init_mutex;
 
+// Set while the grab thread updates an automatic mode parameter switched off by a manual
+// value (ZedCamera::syncAutoModeParams()): the parameter handler, which runs under the
+// parameter lock, refuses the update if a newer request changed the mode meanwhile
+thread_local bool tMirroringAutoMode = false;
+
 // Name of the node parameter that sets a video setting, to name it in the messages
 std::string videoSettingParamName(sl::VIDEO_SETTINGS setting)
 {
@@ -572,12 +577,15 @@ void ZedCamera::getVideoParams()
     mTriggerAutoWB = false;
   }
 
+  // The exposure time range depends on the camera model and its video mode: these limits cover
+  // every camera, the range of the open camera is checked by fitExposureTimeToCamera()
+
   // ZED X HDR cameras: manual exposure time and gains only (analog and
   // digital gain in mdB), the other GMSL settings are not available
   if (sl_tools::isZEDXHDR(mCamUserModel)) {
     sl_tools::getParam(
       shared_from_this(), "video.exposure_time", mGmslExpTime,
-      mGmslExpTime, " * Exposure time: ", true, 100, 33000);
+      mGmslExpTime, " * Exposure time: ", true, 1, sl_tools::EXPOSURE_TIME_PARAM_MAX);
     sl_tools::getParam(
       shared_from_this(), "video.analog_gain", mGmslAnalogGain,
       mGmslAnalogGain, " * Analog Gain: ", true, 0, 30000);
@@ -590,16 +598,17 @@ void ZedCamera::getVideoParams()
   if (sl_tools::isZEDX(mCamUserModel)) {
     sl_tools::getParam(
       shared_from_this(), "video.exposure_time", mGmslExpTime,
-      mGmslExpTime, " * ZED X Exposure time: ", true, 28,
-      66000);
+      mGmslExpTime, " * ZED X Exposure time: ", true, 1,
+      sl_tools::EXPOSURE_TIME_PARAM_MAX);
+    // -1: the camera limit
     sl_tools::getParam(
       shared_from_this(), "video.auto_exposure_time_range_min",
       mGmslAutoExpTimeRangeMin, mGmslAutoExpTimeRangeMin,
-      " * ZED X Auto Exp. time range min: ", true, 28, 66000);
+      " * ZED X Auto Exp. time range min: ", true, -1, sl_tools::EXPOSURE_TIME_PARAM_MAX);
     sl_tools::getParam(
       shared_from_this(), "video.auto_exposure_time_range_max",
       mGmslAutoExpTimeRangeMax, mGmslAutoExpTimeRangeMax,
-      " * ZED X Auto Exp. time range max: ", true, 28, 66000);
+      " * ZED X Auto Exp. time range max: ", true, -1, sl_tools::EXPOSURE_TIME_PARAM_MAX);
     sl_tools::getParam(
       shared_from_this(), "video.exposure_compensation",
       mGmslExposureComp, mGmslExposureComp,
@@ -1218,12 +1227,15 @@ bool ZedCamera::isDepthRequired()
     (mPosTrkMode != sl::POSITIONAL_TRACKING_MODE::GEN_3);
 #endif
 
-  // Object Detection (especially CUSTOM_YOLOLIKE_BOX_OBJECTS) needs depth for
-  // 3D bbox lifting. Without this, grab() runs with enable_depth=false and
-  // the Custom OD inference never produces output (is_new stays false forever).
-  bool depth_required_for_od = mObjDetRunning;
+  // Object Detection, Body Tracking and Spatial Mapping are fed by the SDK only
+  // on frames grabbed with enable_depth=true: without it, the detection never
+  // produces output (is_new stays false forever) and the map stays empty. This
+  // is the case whenever nothing else requires depth, e.g. with Positional
+  // Tracking GEN_3 (the SDK 5.6 default) and no depth subscribers.
+  bool depth_required_for_modules =
+    mObjDetRunning || mBodyTrkRunning || mSpatialMappingRunning;
 
-  return tot_sub > 0 || depth_required_for_pos_trk || depth_required_for_od;
+  return tot_sub > 0 || depth_required_for_pos_trk || depth_required_for_modules;
 }
 
 void ZedCamera::applyDepthSettings()
@@ -1245,8 +1257,65 @@ void ZedCamera::applyDepthSettings()
   }
 }
 
+void ZedCamera::switchAutoExpGainOff()
+{
+  if (mCamAutoExpGain) {
+    mCamAutoExpGain = false;
+    mAutoExpGainParamStale = true;
+  }
+}
+
+void ZedCamera::switchAutoWBOff()
+{
+  if (mCamAutoWB) {
+    mCamAutoWB = false;
+    mAutoWBParamStale = true;
+  }
+}
+
+void ZedCamera::syncAutoModeParams()
+{
+  // Called without mDynParMutex held: set_parameter() runs the parameter callback
+  auto sync = [this](std::atomic<bool> & stale, const std::string & name, bool value) {
+      if (!stale.exchange(false)) {
+        return;
+      }
+      tMirroringAutoMode = true;
+      const auto res = set_parameter(rclcpp::Parameter(name, value));
+      tMirroringAutoMode = false;
+      DEBUG_STREAM_CTRL(
+        "'" << name << "' updated to " << (value ? "true" : "false") << " after a manual value: "
+            << (res.successful ? "OK" : res.reason));
+    };
+  sync(mAutoExpGainParamStale, "video.auto_exposure_gain", mCamAutoExpGain);
+  sync(mAutoWBParamStale, "video.auto_whitebalance", mCamAutoWB);
+
+  // A limit of the automatic exposure range set to -1 at runtime: the parameter shows the camera
+  // limit in use, as at start
+  if (mAutoExpRangeParamStale.exchange(false)) {
+    std::vector<rclcpp::Parameter> shown;
+    const std::pair<const char *, int> limits[] = {
+      {"video.auto_exposure_time_range_min", mGmslAutoExpTimeRangeMin},
+      {"video.auto_exposure_time_range_max", mGmslAutoExpTimeRangeMax}};
+    for (const auto & limit : limits) {
+      // Only a parameter still at -1: a newer value set meanwhile is kept
+      if (limit.second > 0 && get_parameter(limit.first).as_int() < 0) {
+        shown.emplace_back(limit.first, limit.second);
+      }
+    }
+    if (!shown.empty()) {
+      tMirroringAutoMode = true;
+      set_parameters(shown);
+      tMirroringAutoMode = false;
+      DEBUG_STREAM_CTRL("Automatic exposure range parameters updated to the camera limits in use");
+    }
+  }
+}
+
 void ZedCamera::applyVideoSettings()
 {
+  syncAutoModeParams();
+
   if (!mSvoMode && mCamSettingsDirty && mFrameCount % 10 == 0) {
     std::lock_guard<std::mutex> lock(mDynParMutex);
 
@@ -1462,6 +1531,42 @@ void ZedCamera::applyZEDXExposureSettings()
     mVideoSettingsApplyOk &=
       applyVideoSetting(sl::VIDEO_SETTINGS::EXPOSURE_TIME, mGmslExpTime);
   }
+}
+
+void ZedCamera::fitExposureTimeToCamera()
+{
+  const bool live = !mSvoMode && !mStreamMode && !mSimMode;
+  if (!has_parameter("video.exposure_time") ||
+    !sl_tools::getExposureTimeRange(*mZed, live, mCamExpTimeLimitMin, mCamExpTimeLimitMax))
+  {
+    // A bound of -1 is sent as it is: the ZED SDK, or the stream sender, uses the camera limit
+    return;
+  }
+  const int lo = mCamExpTimeLimitMin;
+  const int hi = mCamExpTimeLimitMax;
+  RCLCPP_INFO_STREAM(
+    get_logger(), " * Exposure time range of the camera: [" << lo << ", " << hi << "] us");
+
+  // `warn`: false when the value is not used, so that a default value outside the range of a
+  // fast video mode (e.g. 16000 us at 120 fps) is fitted silently
+  auto fit = [&](const std::string & name, int & value, int limit, bool warn) {
+      if (!has_parameter(name)) {
+        return;
+      }
+      const int configured = value;
+      if (sl_tools::fitExposureTime(value, lo, hi, limit) && warn) {
+        RCLCPP_WARN_STREAM(
+          get_logger(), "'" << name << "' (" << configured
+                            << " us) is outside the exposure time range of the camera in its video mode, ["
+                            << lo << ", " << hi << "] us: " << value << " us is used.");
+      }
+      // The parameter shows the value in use (the parameter callback is not set yet)
+      set_parameter(rclcpp::Parameter(name, value));
+    };
+  // The exposure time is used only with the manual exposure
+  fit("video.exposure_time", mGmslExpTime, lo, !mCamAutoExpGain);
+  fit("video.auto_exposure_time_range_min", mGmslAutoExpTimeRangeMin, lo, true);
+  fit("video.auto_exposure_time_range_max", mGmslAutoExpTimeRangeMax, hi, true);
 }
 
 void ZedCamera::applyZEDXAutoExposureTimeRange()
@@ -3638,23 +3743,47 @@ bool ZedCamera::handleGmsl2Params(
     int val = param.as_int();
     if (name == "video.exposure_time") {
       mGmslExpTime = val;
-      mCamAutoExpGain = false;
+      switchAutoExpGainOff();
     } else if (name == "video.auto_exposure_time_range_min") {
+      // -1: the camera limit, applied as the camera minimum when the camera range is known
+      if (mCamExpTimeLimitMin > 0) {
+        sl_tools::fitExposureTime(val, mCamExpTimeLimitMin, mCamExpTimeLimitMax, mCamExpTimeLimitMin);
+      }
+      if (tMirroringAutoMode) {
+        // The grab thread shows the value in use: nothing to apply
+        return true;
+      }
       mGmslAutoExpTimeRangeMin = val;
+      if (val != param.as_int()) {
+        // The parameter must show the value in use instead of -1
+        mAutoExpRangeParamStale = true;
+      }
     } else if (name == "video.auto_exposure_time_range_max") {
+      // -1: the camera limit, applied as the camera maximum when the camera range is known
+      if (mCamExpTimeLimitMin > 0) {
+        sl_tools::fitExposureTime(val, mCamExpTimeLimitMin, mCamExpTimeLimitMax, mCamExpTimeLimitMax);
+      }
+      if (tMirroringAutoMode) {
+        // The grab thread shows the value in use: nothing to apply
+        return true;
+      }
       mGmslAutoExpTimeRangeMax = val;
+      if (val != param.as_int()) {
+        // The parameter must show the value in use instead of -1
+        mAutoExpRangeParamStale = true;
+      }
     } else if (name == "video.exposure_compensation") {
       mGmslExposureComp = val;
     } else if (name == "video.analog_gain") {
       mGmslAnalogGain = val;
-      mCamAutoExpGain = false;
+      switchAutoExpGainOff();
     } else if (name == "video.auto_analog_gain_range_min") {
       mGmslAnalogGainRangeMin = val;
     } else if (name == "video.auto_analog_gain_range_max") {
       mGmslAnalogGainRangeMax = val;
     } else if (name == "video.digital_gain") {
       mGmslDigitalGain = val;
-      mCamAutoExpGain = false;
+      switchAutoExpGainOff();
     } else if (name == "video.auto_digital_gain_range_min") {
       mGmslAutoDigitalGainRangeMin = val;
     } else if (name == "video.auto_digital_gain_range_max") {
@@ -3731,13 +3860,13 @@ bool ZedCamera::handleCommonVideoParams(
       mCamGamma = val;
     } else if (name == "video.exposure") {
       mCamExposure = val;
-      mCamAutoExpGain = false;
+      switchAutoExpGainOff();
     } else if (name == "video.gain") {
       mCamGain = val;
-      mCamAutoExpGain = false;
+      switchAutoExpGainOff();
     } else if (name == "video.whitebalance_temperature") {
       mCamWBTemp = val * 100;
-      mCamAutoWB = false;
+      switchAutoWBOff();
     }
     mCamSettingsDirty = true;
     DEBUG_STREAM_DYN_PARAMS("Parameter '" << name << "' correctly set to " << val);
@@ -3751,6 +3880,12 @@ bool ZedCamera::handleCommonVideoParams(
       return true;
     }
     bool val = param.as_bool();
+    // A request received after the manual value wins over the update of the grab thread
+    if (tMirroringAutoMode && val != mCamAutoExpGain) {
+      result.successful = false;
+      result.reason = name + " changed meanwhile, the newer value is kept";
+      return true;
+    }
     if (val != mCamAutoExpGain) {
       mTriggerAutoExpGain = true;
     }
@@ -3767,6 +3902,12 @@ bool ZedCamera::handleCommonVideoParams(
       return true;
     }
     bool val = param.as_bool();
+    // A request received after the manual value wins over the update of the grab thread
+    if (tMirroringAutoMode && val != mCamAutoWB) {
+      result.successful = false;
+      result.reason = name + " changed meanwhile, the newer value is kept";
+      return true;
+    }
     if (val != mCamAutoWB) {
       mTriggerAutoWB = true;
     }

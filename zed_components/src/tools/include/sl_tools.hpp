@@ -66,13 +66,22 @@ namespace sl_tools
  * cannot be configured): the node catches it and stops on its own, so the other
  * components of the same container keep running. Never call `exit()` from a
  * component: it tears the whole container down, with the cameras of the other
- * nodes still grabbing (SDK-515).
+ * nodes still grabbing.
  */
 class NodeFatalError : public std::runtime_error
 {
 public:
   using std::runtime_error::runtime_error;
 };
+
+/*! \brief Stop the whole process after a node failure, with a failure status
+ *
+ * Shuts ROS 2 down, so every node of the process is destroyed normally, and
+ * makes the process end with `EXIT_FAILURE`: a container `main` returns 0
+ * after `rclcpp::shutdown`, and a supervisor must be able to tell a failure
+ * from a requested stop. Used when `general.exit_on_failure` is true.
+ */
+void stopProcessWithFailure();
 
 /*! \brief Get a parameter from the node
  * \param node : the node to get the parameter from
@@ -207,6 +216,50 @@ bool findDeviceBySerial(
  * \param err the error returned by `setCameraSettings`
  */
 bool isVideoSettingRejected(sl::ERROR_CODE err);
+
+/*! \brief Upper limit of the exposure time parameters, in microseconds: one
+ * frame period at 15 fps, the longest exposure of any camera. The range of the
+ * open camera is narrower, and depends on its video mode.
+ */
+constexpr int EXPOSURE_TIME_PARAM_MAX = 66667;
+
+/*! \brief get the exposure time range of the open camera, in microseconds, in
+ * its current video mode
+ * \param zed the camera (sl::Camera or sl::CameraOne)
+ * \param live false for an SVO, a stream or a simulated camera: the range is
+ *        then not known (a stream receiver does not know the sender's camera)
+ * \return false if the range is not known
+ */
+template<typename CameraT>
+bool getExposureTimeRange(CameraT & zed, bool live, int & min, int & max)
+{
+  min = max = -1;
+  int lo = 0, hi = 0;
+  if (!live ||
+    zed.getCameraSettingsRange(sl::VIDEO_SETTINGS::EXPOSURE_TIME, lo, hi) != sl::ERROR_CODE::SUCCESS ||
+    lo <= 0 || hi < lo)
+  {
+    return false;
+  }
+  min = lo;
+  max = hi;
+  return true;
+}
+
+/*! \brief fit an exposure time value to the camera range [min, max]: a value
+ * of 0 or less (the camera limit) becomes `limit`, a value outside the range is
+ * brought back to it.
+ * \return true if a value given by the user was changed, to tell the user
+ */
+bool fitExposureTime(int & value, int min, int max, int limit);
+
+/*! \brief check a new value of an exposure time parameter against the camera
+ * range [min, max]
+ * \param value the new value; 0 or less (the camera limit) is always accepted
+ * \param min,max the camera range, -1 if not known: any value is then accepted
+ * \return an empty string if the value is accepted, the reason to refuse it otherwise
+ */
+std::string checkExposureTime(const std::string & paramName, int value, int min, int max);
 
 /*! \brief check if a depth mode is one of the NEURAL depth modes
  * \param mode the depth mode to check

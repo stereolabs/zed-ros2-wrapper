@@ -1373,7 +1373,7 @@ void ZedCameraOne::applyExposureCompensationAndDenoising()
 
 void ZedCameraOne::publishCameraInfos()
 {
-  rclcpp::Time pub_ts = get_clock()->now();
+  rclcpp::Time pub_ts = _usePubTimestamps ? get_clock()->now() : _frameTimestamp;
 
   publishCameraInfo(_pubColorImgInfo, _camInfoMsg, pub_ts);
   publishCameraInfo(_pubColorRawImgInfo, _camInfoRawMsg, pub_ts);

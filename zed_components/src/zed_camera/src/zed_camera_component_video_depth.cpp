@@ -3491,7 +3491,7 @@ void ZedCamera::handleVideoDepthPublishing()
 
 void ZedCamera::publishCameraInfos()
 {
-  rclcpp::Time pub_ts = get_clock()->now();
+  rclcpp::Time pub_ts = mUsePubTimestamps ? get_clock()->now() : mFrameTimestamp;
 
   publishCameraInfo(mPubRgbCamInfo, mLeftCamInfoMsg, pub_ts);
   publishCameraInfo(mPubRawRgbCamInfo, mLeftCamInfoRawMsg, pub_ts);

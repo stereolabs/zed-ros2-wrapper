@@ -417,6 +417,9 @@ protected:
   void startPathPubTimer(double pathTimerRate);
   void startTempPubTimer();
   void startHeartbeatTimer();
+#if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 53
+  void refreshSdkMonotonicOffset(bool initial);
+#endif
 
   // Region of Interest
   std::string getParam(
@@ -587,6 +590,11 @@ private:
   // Maximum backward host-clock step followed per sample, in ms, in
   // SYSTEM_CLOCK mode. 4.0 is the ZED SDK default; negative disables clamping.
   double mMaxSysClockStepMs = 4.0;
+  // Period of the monotonic-clock offset refresh, in ms, with a monotonic
+  // clock. 0.0 keeps the offset captured at camera open.
+  double mMonoOffsetRefreshMs = 0.0;
+  // Offset change, in ms, above which a refresh logs a host clock step.
+  double mMonoOffsetStepWarnMs = 100.0;
 #endif
   // Time reference used for the frame timestamps of the published data
   sl::TIME_REFERENCE mTsReference = sl::TIME_REFERENCE::IMAGE;
@@ -1116,6 +1124,7 @@ private:
     mTempPubTimer;    // Timer to retrieve and publish CMOS temperatures
   rclcpp::TimerBase::SharedPtr mGnssPubCheckTimer;
   rclcpp::TimerBase::SharedPtr mHeartbeatTimer;
+  rclcpp::TimerBase::SharedPtr mSdkOffsetTimer;  // Follows host clock steps in monotonic mode
   // <---- Threads and Timers
 
   // ----> Thread Sync

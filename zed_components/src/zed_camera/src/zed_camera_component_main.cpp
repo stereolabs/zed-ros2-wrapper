@@ -18,6 +18,8 @@
 
 #include <sys/resource.h>
 
+#include <cstdlib>
+
 #include <diagnostic_msgs/msg/diagnostic_status.hpp>
 #include <limits>
 #include <rcl_interfaces/msg/parameter_descriptor.hpp>
@@ -270,6 +272,10 @@ void ZedCamera::deInitNode()
     std::lock_guard<std::mutex> lock(mMappingMutex);
     stop3dMapping();
     DEBUG_COMM("... 3D Mapping stopped");
+  }
+
+  if (mSdkOffsetTimer) {
+    mSdkOffsetTimer->cancel();
   }
 
   if (mPathTimer) {
@@ -1425,6 +1431,16 @@ void ZedCamera::getGeneralParams()
     shared_from_this(), "general.max_system_clock_step_ms",
     mMaxSysClockStepMs, mMaxSysClockStepMs,
     " * Max system clock step [ms]: ", false, -1.0, 1000.0);
+
+  sl_tools::getParam(
+    shared_from_this(), "general.monotonic_offset_refresh_ms",
+    mMonoOffsetRefreshMs, mMonoOffsetRefreshMs,
+    " * Monotonic offset refresh [ms]: ", false, 0.0, 3600000.0);
+
+  sl_tools::getParam(
+    shared_from_this(), "general.monotonic_offset_step_warn_ms",
+    mMonoOffsetStepWarnMs, mMonoOffsetStepWarnMs,
+    " * Monotonic offset step warning [ms]: ", false, 0.0, 3600000.0);
 #endif
 
 #if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 55
@@ -3061,16 +3077,12 @@ bool ZedCamera::startCamera()
       mUptimer.tic(); // Sets the beginning of the camera connection time
 #if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 53
       if (mUseSdkMonotonicClock && !mSvoMode && !mSimMode) {
-        const sl::Timestamp sdk_now = sl::getCurrentTimeStamp();
-        const rclcpp::Time ros_now = get_clock()->now();
-        const int64_t offset_ns =
-          static_cast<int64_t>(ros_now.nanoseconds()) -
-          static_cast<int64_t>(sdk_now.getNanoseconds());
-        sl_tools::setSdkLiveTimeOffsetNs(offset_ns);
-        RCLCPP_INFO_STREAM(
-          get_logger(),
-          "SDK monotonic-clock offset captured: "
-            << (offset_ns / 1000000) << " ms");
+        refreshSdkMonotonicOffset(true);
+        if (mMonoOffsetRefreshMs > 0.0) {
+          mSdkOffsetTimer = create_wall_timer(
+            std::chrono::milliseconds(static_cast<int64_t>(mMonoOffsetRefreshMs)),
+            [this]() {refreshSdkMonotonicOffset(false);});
+        }
       }
 #endif
       break;
@@ -4059,6 +4071,32 @@ void ZedCamera::startHeartbeatTimer()
     std::chrono::duration_cast<std::chrono::milliseconds>(pubPeriod_msec),
     std::bind(&ZedCamera::callback_pubHeartbeat, this));
 }
+
+#if (ZED_SDK_MAJOR_VERSION * 10 + ZED_SDK_MINOR_VERSION) >= 53
+void ZedCamera::refreshSdkMonotonicOffset(bool initial)
+{
+  const sl::Timestamp sdk_now = sl::getCurrentTimeStamp();
+  const rclcpp::Time ros_now = get_clock()->now();
+  const int64_t offset_ns =
+    static_cast<int64_t>(ros_now.nanoseconds()) -
+    static_cast<int64_t>(sdk_now.getNanoseconds());
+  const int64_t change_ns = offset_ns - sl_tools::getSdkLiveTimeOffsetNs();
+  sl_tools::setSdkLiveTimeOffsetNs(offset_ns);
+  if (initial) {
+    RCLCPP_INFO_STREAM(
+      get_logger(),
+      "SDK monotonic-clock offset captured: "
+        << (offset_ns / 1000000) << " ms");
+  } else if (std::llabs(change_ns) >
+    static_cast<int64_t>(mMonoOffsetStepWarnMs * 1e6))
+  {
+    RCLCPP_WARN_STREAM(
+      get_logger(),
+      "Host clock step detected: SDK monotonic-clock offset moved by "
+        << (change_ns / 1000000) << " ms");
+  }
+}
+#endif
 
 void ZedCamera::startTempPubTimer()
 {
